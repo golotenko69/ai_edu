@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>G-Mentor</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/common.css">
+<link rel="stylesheet" href="/mentor.css">
+<script src="/theme.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <button class="ghost sm" id="toggle" aria-label="Меню" aria-controls="rail"></button>
+  <a class="brand" href="#" id="brand">G-Mentor</a>
+  <a id="panel" class="hidden" href="/teacher">Панель преподавателя</a>
+  <div class="spacer"></div><span class="label muted" id="user"></span>
+  <button id="theme" class="ghost" aria-label="Сменить тему"></button>
+  <button class="sm ghost" onclick="logout()">Выйти</button>
+</header>
+<div id="layout">
+  <aside id="rail">
+    <button id="newChat">Новый личный чат</button>
+    <label class="rail-search"><input type="search" id="search" placeholder="Поиск по названию" aria-label="Поиск уроков и чатов"></label>
+    <div id="lessons"></div>
+    <div id="history"></div>
+    <p class="muted small hidden" id="noMatches">Ничего не найдено</p>
+    <a class="small muted hidden" id="archive" href="/student.html">Архив заданий</a>
+  </aside>
+  <button id="shade" aria-label="Закрыть меню"></button>
+  <main>
+    <div id="context" class="row wrap">
+      <div class="grow"><div id="scope" class="small muted"></div><strong id="title">Новый чат</strong></div>
+      <span class="badge hidden" id="demo">Демо</span>
+      <span id="mode"></span>
+      <span id="waiting" class="small status-wait hidden" role="status">Ждём преподавателя</span>
+      <button class="sm hidden" id="help">Позвать преподавателя</button>
+    </div>
+    <details id="brief" class="hidden"><summary>Задание урока</summary><div></div></details>
+    <details id="feedback" class="hidden"><summary>Комментарий преподавателя</summary><div></div></details>
+    <div id="scroll"><div class="column">
+      <section id="welcome">
+        <a id="resume" class="hidden"></a>
+        <h1>Над чем поработаем?</h1>
+        <div id="suggestions" class="row wrap">
+          <button data-example="Объясни на простом примере, как работает ">Объяснить тему</button>
+          <button data-example="Помоги найти причину ошибки. Вот её текст и мой код: ">Разобрать ошибку</button>
+          <button data-example="Проверь мою работу и подскажи, что можно улучшить: ">Проверить работу</button>
+        </div>
+      </section>
+      <div id="messages" aria-live="polite"></div>
+      <div id="progress" class="muted small"></div>
+      <div id="startCompose"></div>
+    </div></div>
+    <div id="bottom" class="column">
+      <form id="compose">
+        <textarea id="prompt" rows="2" maxlength="6000" placeholder="Задайте вопрос или опишите задачу…" aria-label="Задача для агента" required></textarea>
+        <div class="row wrap">
+          <button type="button" class="sm" id="folder">Открыть папку</button>
+          <button type="button" class="sm hidden" id="files" aria-controls="filePane">Файлы</button>
+          <button type="button" class="sm ghost hidden" id="detach" aria-label="Отключить папку">×</button>
+          <span class="spacer"></span>
+          <button class="sm hidden" type="button" id="stop">Остановить</button>
+          <button id="send" class="primary" type="submit">Отправить</button>
+        </div>
+      </form>
+      <div class="row wrap small muted" id="guidance"><span id="rules"></span>
+        <details id="notice"><summary>Доступ к файлам</summary>По запросу агента имена и текст файлов передаются серверу и модели. Открывайте только папку проекта. После перезагрузки подключите её заново.</details>
+      </div>
+    </div>
+  </main>
+  <aside id="filePane" class="hidden" aria-label="Файлы выбранной папки">
+    <div class="row"><strong class="grow">Файлы проекта</strong><button id="reloadFiles" class="sm">Обновить</button><button id="closeFiles" class="ghost sm" aria-label="Закрыть файлы">×</button></div>
+    <p class="small muted" id="permission"></p><div id="fileList"></div>
+  </aside>
+</div>
+<script src="/common.js"></script>
+<script src="/folder.js"></script>
+<script src="/review.js"></script>
+<script src="/mentor.js"></script>
+</body>
+</html>

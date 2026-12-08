@@ -1,5 +1,5 @@
 /* ====================================================================
-   ИИ-наставник — дизайн-система «монохром»
+   G-Mentor — дизайн-система «монохром»
    Только чёрный, белый и серые. Без скруглений, теней, градиентов.
    ==================================================================== */
 /* шрифты лежат локально (web/vendor/fonts) — интерфейс работает без интернета */
@@ -17,6 +17,10 @@
 @font-face { font-family: "JetBrains Mono"; font-weight: 500; font-display: swap; src: url("/vendor/fonts/jbmono-500-latin.woff2") format("woff2"); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
 
 :root {
+  --focus: #a5b4fc;
+  --positive: #86d9a5;
+  --attention: #ffca76;
+  --negative: #f58c8c;
   --bg: #0B0B0C;
   --panel: #111113;
   --panel-2: #18181B;
@@ -44,6 +48,13 @@
   --code-bg: #0E0E10;
 }
 
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #fff; --panel: #f6f7f9; --panel-2: #eef0f4; --panel-3: #e6e9f1;
+  --line: #dfe1e7; --line-2: #c1c6d0; --text: #16171b; --muted: #545967; --dim: #616675;
+  --inv-bg: #1b1c21; --inv-text: #fff; --code-bg: #f2f4f7; --agent-bg: #e9edf7;
+  --focus: #4454ae; --positive: #146438; --attention: #925300; --negative: #aa2e36;
+}
 * { box-sizing: border-box; border-radius: 0 !important; }
 html, body { margin: 0; height: 100%; }
 body {
@@ -128,13 +139,18 @@ input[type=checkbox]:checked::after { content: ""; width: 7px; height: 4px; bord
 input[type=range] { appearance: none; height: 3px; background: var(--line); border: none; padding: 0; }
 input[type=range]::-webkit-slider-thumb { appearance: none; width: 12px; height: 12px; background: var(--text); cursor: pointer; }
 
-/* --- плашки и метки статусов (без цвета: заливка / контур / пунктир) --- */
+/* --- плашки и метки статусов --- */
 .card { background: var(--panel); border: 1px solid var(--line); padding: 20px 22px; }
 .badge { display: inline-flex; align-items: center; gap: 6px; padding: 3px 7px; border: 1px solid var(--line-2); color: var(--muted); white-space: nowrap; line-height: 1.3; }
 .badge.accent, .badge.agent { color: var(--text); border-color: var(--line-2); }
 .badge.ok { color: var(--inv-text); background: var(--inv-bg); border-color: var(--inv-bg); }
 .badge.bad { color: var(--text); border-color: var(--text); }
 .badge.warn { color: var(--text); border-style: dashed; border-color: var(--muted); }
+#theme { padding: 8px; flex: none; }
+#theme svg { width: 18px; height: 18px; }
+.status-wait { color: var(--attention); }
+.status-ok { color: var(--positive); }
+.status-error { color: var(--negative); }
 .dot { width: 7px; height: 7px; display: inline-block; border: 1px solid var(--muted); flex: none; }
 .dot.on { background: var(--text); border-color: var(--text); animation: blink 1.4s steps(1) infinite; }
 
@@ -150,9 +166,7 @@ table.tbl tr.clickable { cursor: pointer; }
 .topbar { height: 56px; display: flex; align-items: center; gap: 16px; padding: 0 20px; background: var(--bg); border-bottom: 1px solid var(--line); position: relative; }
 .brand { display: flex; align-items: center; gap: 12px; font-family: var(--font-head); font-weight: 400; font-size: 17px; letter-spacing: -0.02em; text-decoration: none; }
 .brand .label { color: var(--muted); }
-.logo-mx { display: grid; grid-template-columns: repeat(3, 6px); gap: 2px; flex: none; }
-.logo-mx i { width: 6px; height: 6px; background: var(--text); }
-.logo-mx i:nth-child(2), .logo-mx i:nth-child(8) { background: #3F3F44; }
+.logo-mx { display: inline-block; width: 24px; height: 24px; flex: none; background: var(--text); mask: url("/logo.svg") center / contain no-repeat; }
 
 /* --- индикатор ИИ: матрица 3×3, мерцающая волной --- */
 .ai-mx { display: inline-grid; grid-template-columns: repeat(3, var(--s, 5px)); gap: calc(var(--s, 5px) / 2.5); vertical-align: middle; flex: none; }
@@ -188,7 +202,7 @@ table.tbl tr.clickable { cursor: pointer; }
 @keyframes fadein { from { opacity: 0; } }
 
 /* --- уведомления --- */
-.toast-wrap { position: fixed; right: 20px; bottom: 20px; display: flex; flex-direction: column; gap: 8px; z-index: 1000; }
+.toast-wrap { position: fixed; right: 20px; bottom: 20px; display: flex; flex-direction: column; gap: 8px; z-index: 1000; pointer-events: none; max-width: calc(100vw - 40px); overflow-wrap: anywhere; }
 .toast { background: var(--inv-bg); color: var(--inv-text); padding: 12px 16px; max-width: 420px; font-size: 14px; border: 1px solid var(--inv-bg); animation: rise 350ms var(--ease) both; display: flex; gap: 10px; align-items: flex-start; }
 .toast::before { content: ""; width: 6px; height: 6px; background: var(--inv-text); flex: none; margin-top: 7px; }
 .toast.bad { background: var(--bg); color: var(--text); border-color: var(--text); }

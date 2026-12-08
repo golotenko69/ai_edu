@@ -1,31 +1,32 @@
-"""Сборка icon.ico (16–256 px) из фирменной матрицы 3×3 — только стандартная библиотека."""
+"""Сборка иконок G-Mentor (16–256 px) из модульной буквы G."""
 import os
 import struct
 import zlib
 
 BG = (11, 11, 12, 255)
 FG = (245, 245, 242, 255)
-DIM = (63, 63, 68, 255)
+PATTERN = ("11111", "10000", "10111", "10001", "11111")
 
 
 def matrix_png(size):
-    # сетка 3×3: квадраты занимают ~70% холста, промежутки ~9% стороны квадрата
-    pad = round(size * 0.14)
-    gap = max(1, round(size * 0.055))
-    cell = (size - 2 * pad - 2 * gap) / 3
+    # Целые пиксели сохраняют резкость модулей на маленьких иконках.
+    cell = max(2, round(size * 0.125))
+    gap = max(1, round(cell / 4))
+    width = 5 * cell + 4 * gap
+    pad = (size - width) // 2
     rows = []
     for y in range(size):
         row = bytearray([0])
         for x in range(size):
             color = BG
             cx, cy = x - pad, y - pad
-            if 0 <= cx < size - 2 * pad and 0 <= cy < size - 2 * pad:
+            if 0 <= cx < width and 0 <= cy < width:
                 col = int(cx // (cell + gap))
                 rw = int(cy // (cell + gap))
                 inx = cx - col * (cell + gap) < cell
                 iny = cy - rw * (cell + gap) < cell
-                if col < 3 and rw < 3 and inx and iny:
-                    color = DIM if (col == 1 and rw in (0, 2)) else FG
+                if col < 5 and rw < 5 and inx and iny and PATTERN[rw][col] == "1":
+                    color = FG
             row += bytes(color)
         rows.append(bytes(row))
     raw = b"".join(rows)

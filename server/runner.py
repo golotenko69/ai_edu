@@ -11,6 +11,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
+from pathlib import Path
 
 from . import db
 
@@ -81,15 +83,18 @@ def _run(cmd, stdin, timeout, cwd, env=None):
         return {"stdout": "", "stderr": f"Не найдена программа: {e}", "exit_code": -1, "timeout": False, "time": 0}
 
 
+def _execution_env():
+    env = {k: v for k, v in os.environ.items() if k.upper() in
+           ("PATH", "SYSTEMROOT", "TEMP", "TMP", "WINDIR", "COMSPEC", "PATHEXT", "LANG", "HOME")}
+    env.update(PYTHONIOENCODING="utf-8", PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
+    return env
+
+
 def run_code(code, language, stdin="", timeout=None):
     cfg = _cfg()
     timeout = timeout or cfg["timeout"]
     with tempfile.TemporaryDirectory(prefix="aiedu_") as d:
-        env = {k: v for k, v in os.environ.items() if k.upper() in
-               ("PATH", "SYSTEMROOT", "TEMP", "TMP", "WINDIR", "COMSPEC", "PATHEXT", "LANG", "HOME")}
-        env["PYTHONIOENCODING"] = "utf-8"
-        env["PYTHONUTF8"] = "1"
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env = _execution_env()
         if language == "python":
             path = os.path.join(d, "main.py")
             with open(path, "w", encoding="utf-8") as f:
@@ -123,6 +128,81 @@ def run_code(code, language, stdin="", timeout=None):
             return _run([exe], stdin, timeout, d, env)
         return {"stdout": "", "stderr": f"Язык {language} не поддерживается", "exit_code": -1, "timeout": False,
                 "time": 0}
+
+
+def _project_container(root, image, argv, stdin, timeout):
+    name = "aiedu-" + uuid.uuid4().hex
+    cmd = ["docker", "run", "--rm", "-i", "--name", name, "--network", "none", "--memory", "256m",
+           "--cpus", "0.5", "--pids-limit", "128", "-v", f"{root}:/w", "-w", "/w/src"]
+    if hasattr(os, "getuid"):
+        cmd += ["--user", f"{os.getuid()}:{os.getgid()}"]
+    result = _run(cmd + [image, *argv], stdin, timeout, root)
+    if result["timeout"]:
+        # По тайм-ауту завершается клиент docker, контейнер может продолжать работу.
+        _run(["docker", "rm", "-f", name], "", 10, root)
+    return result
+
+
+def run_project(files, path, stdin=""):
+    """Запустить снимок проекта. Пути и содержимое файлов поступают из задания."""
+    from .task_files import safe_path
+
+    entry = safe_path(path)
+    if entry not in files:
+        raise ValueError("Файл запуска не найден")
+    suffix = Path(entry).suffix.lower()
+    cpp_suffixes = (".cpp", ".cc", ".cxx")
+    if suffix not in (".py", *cpp_suffixes):
+        raise ValueError("Выберите файл Python или C++ для запуска")
+
+    cfg = _cfg()
+    with tempfile.TemporaryDirectory(prefix="aiedu_project_") as tmp:
+        root = Path(tmp)
+        src = root / "src"
+        src.mkdir()
+        sources = []
+        for name, content in files.items():
+            relative = safe_path(name)
+            dest = src / relative
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with dest.open("x", encoding="utf-8", newline="") as out:
+                    out.write(content)
+            except (FileExistsError, NotADirectoryError, IsADirectoryError):
+                raise ValueError(f"Конфликт имён в проекте: {name}") from None
+            if dest.suffix.lower() in cpp_suffixes:
+                sources.append("./" + relative)
+
+        env = _execution_env()
+        if suffix == ".py":
+            # В изолированном режиме явно добавляем корень проекта и папку файла.
+            bootstrap = ("import os,runpy,sys; sys.argv=sys.argv[1:]; "
+                         "sys.path[:0]=[os.path.dirname(os.path.abspath(sys.argv[0])),os.getcwd()]; "
+                         "runpy.run_path(sys.argv[0],run_name='__main__')")
+            args = ["-I", "-B", "-X", "utf8", "-c", bootstrap, "./" + entry]
+            if cfg["use_docker"]:
+                return _project_container(root, cfg["docker_python_image"], ["python", *args], stdin, cfg["timeout"] + 5)
+            return _run([sys.executable, *args], stdin, cfg["timeout"], src, env)
+
+        flags = ["-O2", "-std=c++17", "-I.", *sorted(sources), "-o"]
+        if cfg["use_docker"]:
+            image = cfg["docker_cpp_image"]
+            comp = _project_container(root, image, ["g++", *flags, "/w/program"], "", 65)
+        else:
+            cxx = find_cpp_compiler()
+            if not cxx:
+                return {"stdout": "", "stderr": "Компилятор C++ не найден. Установите g++/clang++ или включите Docker.",
+                        "exit_code": -1, "timeout": False, "time": 0}
+            env["PATH"] = os.path.dirname(cxx) + os.pathsep + env.get("PATH", "")
+            exe = str(root / ("program.exe" if os.name == "nt" else "program"))
+            comp = _run([cxx, *flags, exe], "", 60, src, env)
+        if comp["exit_code"] != 0:
+            comp["stderr"] = "Ошибка компиляции:\n" + comp["stderr"]
+            comp["compile_error"] = True
+            return comp
+        if cfg["use_docker"]:
+            return _project_container(root, image, ["/w/program"], stdin, cfg["timeout"] + 5)
+        return _run([exe], stdin, cfg["timeout"], src, env)
 
 
 def _norm(s):

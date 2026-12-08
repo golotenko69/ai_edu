@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     title TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     language TEXT NOT NULL DEFAULT 'python',
+    format TEXT NOT NULL DEFAULT 'code',
     starter_code TEXT NOT NULL DEFAULT '',
     mode TEXT NOT NULL DEFAULT 'hints',
     live_mode TEXT,
@@ -121,6 +122,22 @@ CREATE TABLE IF NOT EXISTS ws_events (
     payload TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_ws_events_project ON ws_events(project_id, id);
+CREATE TABLE IF NOT EXISTS lessons (
+    id INTEGER PRIMARY KEY,
+    course_id INTEGER NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    instructions TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT 'hints' CHECK(mode IN ('explain','hints','agent')),
+    inherit_mode INTEGER NOT NULL DEFAULT 0 CHECK(inherit_mode IN (0,1))
+);
+CREATE TABLE IF NOT EXISTS lesson_chats (
+    project_id INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    lesson_id INTEGER NOT NULL REFERENCES lessons(id) ON DELETE RESTRICT,
+    help_requested INTEGER NOT NULL DEFAULT 0,
+    feedback TEXT NOT NULL DEFAULT '',
+    seen REAL
+);
+CREATE INDEX IF NOT EXISTS idx_lesson_chats ON lesson_chats(lesson_id);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -141,8 +158,28 @@ def connect():
     return conn
 
 
+def close():
+    conn = getattr(_local, "conn", None)
+    if conn is not None:
+        conn.close()
+        del _local.conn
+
+
 def init():
-    connect().executescript(SCHEMA)
+    from . import task_files
+    conn = connect()
+    conn.executescript(SCHEMA + task_files.SCHEMA)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if not any(row["name"] == "format" for row in conn.execute("PRAGMA table_info(tasks)")):
+            conn.execute("ALTER TABLE tasks ADD COLUMN format TEXT NOT NULL DEFAULT 'code'")
+        if not any(row["name"] == "inherit_mode" for row in conn.execute("PRAGMA table_info(lessons)")):
+            conn.execute("ALTER TABLE lessons ADD COLUMN inherit_mode INTEGER NOT NULL DEFAULT 0 "
+                         "CHECK(inherit_mode IN (0,1))")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def q(sql, params=()):
@@ -161,9 +198,10 @@ def ex(sql, params=()):
 
 def log_event(session_id, etype, payload=None):
     now = time.time()
-    ex("INSERT INTO events (session_id, ts, type, payload) VALUES (?,?,?,?)",
-       (session_id, now, etype, json.dumps(payload or {}, ensure_ascii=False)))
+    event_id = ex("INSERT INTO events (session_id, ts, type, payload) VALUES (?,?,?,?)",
+                  (session_id, now, etype, json.dumps(payload or {}, ensure_ascii=False)))
     ex("UPDATE sessions SET last_activity=? WHERE id=?", (now, session_id))
+    return event_id
 
 
 def get_setting(key, default=None):

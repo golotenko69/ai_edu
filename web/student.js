@@ -1,14 +1,38 @@
-// Клиент студента: редактор + панель агента + запись сессии
+// Рабочее место студента: диалог, результат задания и история работы.
 let ME = null;
 let S = null;            // { session, task, languages }
 let STATE = null;        // последнее состояние с сервера
 let editor = null, monacoRef = null, agentDecor = null;
-let dirty = false, saving = false, pollTimer = null, saveTimer = null;
+let dirty = false, saving = null, pollTimer = null, saveTimer = null;
 let lastCopy = { text: '', source: '' };
 let pendingPasteSource = null;
 let checkModal = null, checkModalId = null;
 let controlEntered = false, lastBlurLog = 0;
-const codeStore = new Map(); let codeSeq = 0;
+let routeVersion = 0, asking = false;
+let answerLines = [], previousAnswer = '';
+let copiedReply = '';
+let taskFiles = [];
+
+function taskFormat(task = S?.task) { return task?.format || 'code'; }
+function isCode() { return taskFormat() === 'code'; }
+function hasFiles() { return ['project', 'document', 'presentation'].includes(taskFormat()); }
+function formatTitle(task) {
+  return taskFormat(task) === 'code' ? (LANG_TITLES[task.language] || 'Программа') : TASK_FORMAT_TITLES[task.format];
+}
+function markDirty() { dirty = true; setSaveState('изменено'); }
+
+function selectPane(pane) {
+  $('#workView').dataset.pane = pane;
+  if (taskFormat() === 'discussion') $('#showResult').textContent = pane === 'result' ? 'Свернуть ответ' : 'Мой ответ';
+  $$('[data-pane]', $('.work-tabs')).forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.pane === pane);
+    btn.setAttribute('aria-pressed', btn.dataset.pane === pane);
+  });
+  if (pane === 'result' && isCode()) editor?.layout();
+}
+$$('[data-pane]', $('.work-tabs')).forEach(btn => btn.onclick = () => selectPane(btn.dataset.pane));
+$('#showResult').onclick = () => selectPane($('#workView').dataset.pane === 'result' ? 'agent' : 'result');
+
 
 // ------------------------------------------------------------------ старт
 (async function init() {
@@ -23,16 +47,26 @@ const codeStore = new Map(); let codeSeq = 0;
   route();
 })();
 
-function route() {
+async function route() {
+  const version = ++routeVersion;
+  stopTimers();
+  if (S && !(await flushDraft())) {
+    if (version === routeVersion) {
+      history.replaceState(null, '', '#task/' + S.task.id);
+      startTimers();
+      toast('Не удалось сохранить работу. Попробуйте ещё раз.', 'bad');
+    }
+    return;
+  }
+  if (version !== routeVersion) return;
+  S = null;
+  STATE = null;
   const m = location.hash.match(/^#task\/(\d+)/);
-  if (m) openTask(+m[1]); else showList();
+  if (m) openTask(+m[1], version); else showList(version);
 }
 
 // ------------------------------------------------------------------ список заданий
-async function showList() {
-  stopTimers();
-  if (dirty) await saveCode();
-  S = null;
+async function showList(version) {
   $('#workView').classList.add('hidden');
   $('#listView').classList.remove('hidden');
   $('#crumbTask').textContent = '';
@@ -40,28 +74,30 @@ async function showList() {
   $('#controlOverlay').classList.add('hidden');
   const box = $('#courses');
   box.innerHTML = LOADING('Загрузка заданий');
-  const { courses } = await api('GET', '/api/student/tasks');
+  let courses;
+  try { ({ courses } = await api('GET', '/api/student/tasks')); }
+  catch (e) { if (version === routeVersion) box.textContent = e.message; return; }
+  if (version !== routeVersion) return;
   if (!courses.length) { box.innerHTML = '<div class="empty">Для вашей группы пока нет курсов.</div>'; return; }
   box.innerHTML = '';
   for (const c of courses) {
     const done = c.tasks.filter(t => t.submission).length;
     const head = stagger(h(`<div class="course-head">
       <div class="t"><span class="eyebrow">Курс · ${esc(ME.group || '')}</span><h1>${esc(c.title)}</h1></div>
-      <div class="meta"><span class="num">${pad2(done)}<span class="num dim">/${pad2(c.tasks.length)}</span></span>заданий сдано. ${esc(c.description || '')}</div></div>`));
+      <div class="meta"><span class="course-progress">Сдано ${done} из ${c.tasks.length}</span> ${esc(c.description || '')}</div></div>`));
     const list = h('<div class="task-list"></div>');
-    c.tasks.forEach((t, i) => {
+    c.tasks.forEach(t => {
       const sub = t.submission;
       let status = t.started ? '<span class="badge warn">в работе</span>' : '<span class="badge">не начато</span>';
-      if (sub) status = `<span class="badge ${sub.passed === sub.total ? 'ok' : 'warn'}">сдано ${sub.passed}/${sub.total}</span>`
+      if (sub) status = `<span class="badge ${sub.passed === sub.total ? 'ok' : 'warn'}">сдано${taskFormat(t) === 'code' && sub.total ? ' · ' + sub.passed + '/' + sub.total : ''}</span>`
         + (sub.grade ? `<span class="badge bad">оценка ${esc(sub.grade)}</span>` : '');
+      if (sub?.comment) status += `<div class="small">От преподавателя · ${esc(sub.comment)}</div>`;
       const kind = t.kind === 'control' ? `<span class="badge bad">контрольная${t.control_active ? ' · идёт' : ''}</span>` : '';
-      const row = h(`<div class="task-row">
-        <span class="num">${pad2(i + 1)}</span>
-        <div><div class="title">${esc(t.title)}</div><div class="sub"><span class="badge">${LANG_TITLES[t.language] || t.language}</span>${kind}</div></div>
-        <div class="mode"><span class="label muted">агент</span><div>${MODE_ICONS[t.mode]} · ${MODE_TITLES[t.mode]}</div></div>
+      const row = h(`<a class="task-row" href="#task/${t.id}">
+        <div><div class="title">${esc(t.title)}</div><div class="sub"><span class="badge">${esc(formatTitle(t))}</span>${kind}</div></div>
+        <div class="mode"><span class="label muted">агент</span><div>${esc(MODE_TITLES[t.mode])}</div></div>
         <div class="status">${status}</div>
-        <span class="go">${icon('arrow')}</span></div>`);
-      row.onclick = () => location.hash = '#task/' + t.id;
+        <span class="go">${icon('arrow')}</span></a>`);
       list.appendChild(row);
     });
     stagger(list);
@@ -71,54 +107,101 @@ async function showList() {
 }
 
 // ------------------------------------------------------------------ рабочее место
-async function openTask(taskId) {
-  stopTimers();
+async function openTask(taskId, version) {
   $('#listView').classList.add('hidden');
   $('#workView').classList.remove('hidden');
   let data;
   try {
     data = await api('POST', `/api/student/tasks/${taskId}/session`, { workplace: navigator.platform || '' });
-  } catch (e) { toast(e.message, 'bad'); location.hash = ''; return; }
+  } catch (e) {
+    if (version === routeVersion) { toast(e.message, 'bad'); location.hash = ''; }
+    return;
+  }
+  if (version !== routeVersion) return;
   S = data;
+  asking = false;
+  copiedReply = '';
+  taskFiles = [];
+  $('#askBtn').disabled = true;
+  $('#btnRun').disabled = $('#btnTest').disabled = false;
+  $('#agentMx').classList.add('idle');
+  $('#askInput').value = '';
+  $('#workView').dataset.format = taskFormat();
+  selectPane('agent');
+  const code = isCode();
+  $('#codeWork').classList.toggle('hidden', !code);
+  $('#examples').classList.toggle('hidden', !code);
+  $('#textWork').classList.toggle('hidden', code);
+  $('#fileSection').classList.toggle('hidden', !hasFiles());
+  $('#fileList').replaceChildren();
+  $('#projectRun').classList.add('hidden');
+  $('#projectOutput').textContent = '';
+  $('#projectInput').value = '';
+  $('#resultTitle').textContent = code ? 'Редактор' : (taskFormat() === 'discussion' ? 'Мой ответ' : 'Моя работа');
+  $('#resultTab').textContent = $('#showResult').textContent = $('#resultTitle').textContent;
+  $('#answerLabel').textContent = ({project: 'Комментарий к проекту (по желанию)', presentation: 'Содержание слайдов', document: 'Текст документа'})[taskFormat()] || 'Итоговый ответ';
+  const extension = { document: 'docx', presentation: 'pptx' }[taskFormat()];
+  $('#exportWork').classList.toggle('hidden', !extension);
+  $('#exportWork').textContent = extension ? 'Скачать .' + extension : 'Скачать проект (.zip)';
+  $('#answer').placeholder = taskFormat() === 'presentation' ? 'Начните каждый слайд со строки «# Заголовок». Ниже запишите тезисы.' : '';
+  $('#modeInfo').textContent = '';
+  $('#pendingBanner').classList.add('hidden');
   controlEntered = false;
   const t = S.task;
   $('#crumbTask').textContent = t.title;
   $('#taskTitle').textContent = t.title;
-  $('#taskMeta').textContent = LANG_TITLES[t.language] + (t.kind === 'control' ? ' · контрольная' : ' · учебное задание');
+  $('#taskMeta').textContent = formatTitle(t) + (t.kind === 'control' ? ' · контрольная' : ' · учебное задание');
   $('#taskDesc').textContent = t.description;
   const r = t.rules;
   const rule = (k, v) => `<div class="r"><span class="label">${k}</span><span>${v}</span></div>`;
   let rules = '';
-  if (r.forbidden.length) rules += rule('Агенту запрещено', r.forbidden.map(f => esc(f.title)).join(', '));
+  if (code && r.forbidden.length) rules += rule('Агенту запрещено', r.forbidden.map(f => esc(f.title)).join(', '));
   if (r.hint_limit) rules += rule('Лимит обращений', r.hint_limit);
-  rules += rule('Фрагменты агента', `до ${r.max_fragment_lines} строк`);
+  if (code) rules += rule('Фрагменты агента', `до ${r.max_fragment_lines} строк`);
   rules += rule('Проверка понимания', { block: 'обязательная, без ответа работа блокируется', soft: 'мягкая, можно ответить позже', off: 'выключена' }[r.understanding]);
   $('#taskRules').innerHTML = `<span class="eyebrow">Правила</span><div class="rules">${rules}</div>`;
   $('#taskTests').innerHTML = t.tests_public.map((x, i) => `<div class="test-ex">
-      <div><span class="label">Ввод ${pad2(i + 1)}</span><pre>${esc(x.input)}</pre></div>
+      <div><span class="label">Ввод ${i + 1}</span><pre>${esc(x.input)}</pre></div>
       <div><span class="label">Вывод</span><pre>${esc(x.expected)}</pre></div></div>`).join('')
     + (t.tests_hidden ? `<span class="label muted">+ скрытых тестов: ${t.tests_hidden}</span>` : '')
     + (!S.languages[t.language]?.available ? `<div class="badge bad" style="white-space:normal">${esc(S.languages[t.language]?.info || '')}</div>` : '');
   stagger($('#taskPane'));
-  if (t.tests_public[0]) $('#stdin').value = t.tests_public[0].input;
+  $('#stdin').value = t.tests_public[0]?.input || '';
 
   // чат
   $('#chat').innerHTML = '';
-  if (!S.messages.length) addSystemMsg('Начните работу. Агент поможет в рамках правил преподавателя.');
-  S.messages.forEach(m => addMsg(m.role, m.text, { blocked: m.blocked, rewritten: m.rewritten, ts: m.ts }));
+  if (!S.messages.length) {
+    const starter = { discussion: 'Какие позиции стоит рассмотреть?', project: 'Как разбить проект на этапы?',
+      document: 'Как выстроить структуру документа?', presentation: 'Какую главную мысль вынести на слайды?',
+      code: 'Как подступиться к задаче?' }[taskFormat()];
+    const button = h(`<button class="starter hidden">${esc(starter)}</button>`);
+    button.onclick = () => { $('#askInput').value = starter; $('#askInput').focus(); };
+    $('#chat').appendChild(button);
+  }
+  S.messages.forEach(m => addMsg(m.role, m.text, m));
   $('#output').textContent = 'Нажмите «Запустить», чтобы выполнить программу.';
   $('#output').className = 'console muted';
   $('#testResults').innerHTML = '<span class="muted">Тесты ещё не запускались.</span>';
 
-  await ensureEditor();
-  monacoRef.editor.setModelLanguage(editor.getModel(), t.language === 'cpp' ? 'cpp' : 'python');
-  editor.setValue(S.session.code || '');
-  setAgentLines(S.session.agent_lines || []);
+  if (code) {
+    await ensureEditor();
+    if (version !== routeVersion) return;
+    monacoRef.editor.setModelLanguage(editor.getModel(), t.language === 'cpp' ? 'cpp' : 'python');
+    editor.setValue(S.session.code || '');
+    setAgentLines(S.session.agent_lines || []);
+  } else {
+    previousAnswer = $('#answer').value = S.session.code || '';
+    answerLines = S.session.agent_lines || [];
+  }
   dirty = false;
   setSaveState('сохранено');
-  editor.focus();
-
   await poll();
+  if (version !== routeVersion) return;
+  if (hasFiles()) refreshFiles();
+  startTimers();
+}
+
+function startTimers() {
   pollTimer = setInterval(poll, 3000);
   saveTimer = setInterval(() => { if (dirty) saveCode(); }, 2500);
 }
@@ -154,6 +237,186 @@ function ensureEditor() {
 }
 
 function setSaveState(s) { $('#saveState').textContent = s; }
+
+function setWorkReadonly(readonly) {
+  editor?.updateOptions({ readOnly: readonly });
+  $('#answer').readOnly = readonly;
+  $('#newFile').disabled = readonly;
+  $$('#fileList [data-delete]').forEach(button => button.disabled = readonly);
+  if ($('#runProject').dataset.busy !== 'yes') $('#runProject').disabled = readonly;
+}
+
+// Сохраняем происхождение неизменённых строк при редактировании текста.
+$('#answer').oninput = () => {
+  const next = $('#answer').value;
+  const oldLines = previousAnswer.split('\n'), newLines = next.split('\n');
+  let head = 0, tail = 0;
+  while (head < oldLines.length && head < newLines.length && oldLines[head] === newLines[head]) head++;
+  while (tail < oldLines.length - head && tail < newLines.length - head &&
+         oldLines[oldLines.length - 1 - tail] === newLines[newLines.length - 1 - tail]) tail++;
+  const shift = newLines.length - oldLines.length;
+  answerLines = answerLines.flatMap(line => {
+    if (line <= head) return [line];
+    if (line > oldLines.length - tail) return [line + shift];
+    return line <= newLines.length - tail ? [line] : [];
+  });
+  previousAnswer = next;
+  markDirty();
+};
+
+async function appendAnswer(text) {
+  const session = S;
+  if (!session || isCode() || STATE?.readonly || !['free', 'fragments'].includes(STATE?.mode)) return;
+  if (!await confirmDialog('Добавить ответ агента?', 'Ответ появится в конце вашей работы. Его происхождение будет отмечено в истории задания.', 'Добавить')) return;
+  if (S !== session || !(await flushDraft()) || S !== session) return;
+  const field = $('#answer');
+  const prefix = field.value ? field.value + '\n\n' : '';
+  const from = prefix.split('\n').length;
+  const lines = text.split('\n').map((_, i) => from + i);
+  const result = prefix + text;
+  if (result.length >= 200000) { toast('Текст слишком длинный для итоговой работы', 'bad'); return; }
+  const agentLines = answerLines.concat(lines);
+  field.disabled = true;
+  try {
+    const r = await api('POST', `/api/sessions/${session.session.id}/insert`, {
+      code: result, agent_lines: agentLines, fragment: text, from_line: from, to_line: lines[lines.length - 1],
+    });
+    if (S !== session) return;
+    previousAnswer = field.value = result;
+    answerLines = agentLines;
+    setSaveState('сохранено');
+    selectPane('result');
+    if (r.check) openCheck(r.check);
+  } catch (e) { toast(e.message, 'bad'); } finally { field.disabled = false; }
+}
+
+// Контрольная разрешает перенос текста внутри одного поля.
+function protectControlPaste(field) {
+  let copied = '';
+  field.addEventListener('copy', () => { copied = field.value.slice(field.selectionStart, field.selectionEnd); });
+  field.addEventListener('paste', e => {
+    if (S?.task.kind !== 'control') return;
+    const text = e.clipboardData?.getData('text') || '';
+    if (copied && text === copied) return;
+    e.preventDefault();
+    sendEvent('paste_blocked', { chars: text.length, source: 'external' });
+    toast('На контрольной вставка из внешних источников запрещена', 'bad');
+  });
+}
+protectControlPaste($('#answer'));
+document.addEventListener('copy', () => {
+  const selection = document.getSelection();
+  const origin = selection?.anchorNode?.parentElement;
+  copiedReply = origin?.closest('#chat .msg.agent') ? selection.toString().trim() : '';
+});
+$('#answer').addEventListener('paste', e => {
+  const text = e.clipboardData?.getData('text') || '';
+  if (e.defaultPrevented || !copiedReply || text.trim() !== copiedReply) return;
+  e.preventDefault();
+  if (['fragments', 'free'].includes(STATE?.mode)) appendAnswer(text);
+  else toast('Преподаватель разрешил использовать ответ агента только для обсуждения.', 'bad');
+});
+
+function sessionUrl(action) { return `/api/sessions/${S.session.id}/${action}`; }
+
+async function refreshFiles() {
+  const session = S;
+  try {
+    const { files } = await api('GET', sessionUrl('files'));
+    if (S !== session) return;
+    taskFiles = files;
+    if (taskFormat() === 'project') $('#exportWork').classList.toggle('hidden', files.length === 0);
+    const list = $('#fileList');
+    list.replaceChildren();
+    if (!files.length) list.textContent = 'Файлов пока нет.';
+    for (const { path } of files) {
+      const row = h(`<div class="file-row"><button class="ghost sm file-name"></button><button class="sm ghost" aria-label="Скачать ${esc(path)}">${icon('download')}</button><button class="sm ghost" data-delete aria-label="Удалить ${esc(path)}">${icon('trash')}</button></div>`);
+      const [edit, download, remove] = $$('button', row);
+      edit.textContent = path;
+      edit.onclick = () => openFile(path);
+      download.onclick = () => downloadFile(sessionUrl('download?path=' + encodeURIComponent(path)), path.split('/').pop()).catch(e => toast(e.message, 'bad'));
+      remove.disabled = !!STATE?.readonly || !!STATE?.pending_check?.blocking;
+      remove.onclick = async () => {
+        if (!await confirmDialog('Удалить файл?', `Удалить <b>${esc(path)}</b> из задания?`, 'Удалить', true) || S !== session) return;
+        try {
+          await api('DELETE', sessionUrl('file?path=' + encodeURIComponent(path)));
+          if (S === session) await refreshFiles();
+        } catch (e) { toast(e.message, 'bad'); }
+      };
+      list.appendChild(row);
+    }
+    const entry = $('#entryFile'), selected = entry.value;
+    const runnable = files.filter(f => /\.(py|cpp|cc|cxx)$/i.test(f.path));
+    entry.replaceChildren(...runnable.map(f => new Option(f.path, f.path)));
+    if (runnable.some(f => f.path === selected)) entry.value = selected;
+    $('#projectRun').classList.toggle('hidden', taskFormat() !== 'project' || !runnable.length);
+  } catch (e) {
+    if (S === session) $('#fileList').textContent = e.message;
+  }
+}
+
+async function openFile(path = '') {
+  const session = S;
+  try {
+    const content = path ? (await api('GET', sessionUrl('file?path=' + encodeURIComponent(path)))).content : '';
+    if (S !== session) return;
+    const m = modal(`<h2>${path ? 'Файл задания' : 'Создать файл'}</h2><div class="col">
+      <label class="field"><span>Путь в задании</span><input data-path placeholder="src/main.cpp"></label>
+      <label class="field"><span>Содержимое</span><textarea rows="14" class="mono" data-content spellcheck="false"></textarea></label>
+      </div><div class="actions"><button data-close>Закрыть</button><button class="primary" data-save>Сохранить</button></div>`, { wide: true });
+    const name = $('[data-path]', m.el), body = $('[data-content]', m.el), save = $('[data-save]', m.el);
+    name.value = path; name.readOnly = !!path;
+    body.value = content;
+    protectControlPaste(body);
+    save.disabled = body.readOnly = !!STATE?.readonly || !!STATE?.pending_check?.blocking;
+    save.onclick = async () => {
+      if (S !== session || STATE?.readonly || STATE?.pending_check?.blocking) { m.close(); return; }
+      const dest = name.value.trim();
+      if (!dest) { name.focus(); return; }
+      if (!path && taskFiles.some(f => f.path === dest)) { toast('Файл с таким именем уже есть. Откройте его в списке.', 'bad'); return; }
+      save.disabled = true;
+      try {
+        await api('POST', sessionUrl('file'), { path: dest, content: body.value });
+        m.close();
+        if (S === session) await refreshFiles();
+      } catch (e) { toast(e.message, 'bad'); save.disabled = false; }
+    };
+    (path ? body : name).focus();
+  } catch (e) { toast(e.message, 'bad'); }
+}
+
+async function applyFile(eventId, path) {
+  const session = S;
+  const ok = await confirmDialog('Сохранить файл агента?', `Путь в задании — <b>${esc(path)}</b>. Если файл уже существует, его содержимое будет заменено.`, 'Сохранить');
+  if (!ok || S !== session || STATE?.readonly || STATE?.mode !== 'free') return;
+  try {
+    const r = await api('POST', sessionUrl('apply-file'), { event_id: eventId, path });
+    if (S !== session) return;
+    await refreshFiles();
+    toast('Файл сохранён');
+    if (r.check) openCheck(r.check);
+  } catch (e) { toast(e.message, 'bad'); }
+}
+
+$('#newFile').onclick = () => openFile();
+$('#exportWork').onclick = async () => {
+  const session = S;
+  if (!await flushDraft() || S !== session) return;
+  const ext = { project: 'zip', document: 'docx', presentation: 'pptx' }[taskFormat()];
+  try { await downloadFile(sessionUrl('export'), S.task.title + '.' + ext); }
+  catch (e) { toast(e.message, 'bad'); }
+};
+$('#runProject').onclick = async () => {
+  const session = S, button = $('#runProject'), out = $('#projectOutput');
+  if (taskFormat() !== 'project' || STATE?.readonly) return;
+  button.dataset.busy = 'yes'; button.disabled = true;
+  out.textContent = 'Выполняется…';
+  try {
+    const r = await api('POST', sessionUrl('run-file'), { path: $('#entryFile').value, stdin: $('#projectInput').value });
+    if (S === session) out.textContent = [r.stdout, r.stderr, `Код завершения ${r.exit_code}`].filter(Boolean).join('\n');
+  } catch (e) { if (S === session) out.textContent = e.message; }
+  finally { delete button.dataset.busy; button.disabled = !!STATE?.readonly; }
+};
 
 // ------------------------------------------------------------------ пометка строк агента
 const AGENT_DECO = () => ({
@@ -246,19 +509,33 @@ function sendEvent(type, payload) {
 
 // ------------------------------------------------------------------ сохранение, запуск, тесты
 function codePayload() {
-  return { code: editor.getValue(), agent_lines: getAgentLines() };
+  if (isCode()) return { code: editor.getValue(), agent_lines: getAgentLines() };
+  return { code: $('#answer').value, agent_lines: answerLines };
 }
 
 async function saveCode() {
-  if (!S || saving || STATE?.readonly) return;
-  saving = true; dirty = false;
+  if (saving) return saving;
+  if (!S || STATE?.readonly || !dirty) return true;
+  const session = S;
+  const payload = codePayload();
+  dirty = false;
   setSaveState('сохранение…');
-  try {
-    await api('POST', `/api/sessions/${S.session.id}/code`, codePayload());
-    setSaveState('сохранено ' + new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }));
-  } catch (e) {
-    dirty = true; setSaveState('не сохранено: ' + e.message);
-  } finally { saving = false; }
+  saving = api('POST', `/api/sessions/${session.session.id}/code`, payload).then(() => {
+    if (!dirty && S === session) setSaveState('сохранено');
+    return true;
+  }).catch(e => {
+    if (S === session) { dirty = true; setSaveState('не сохранено · ' + e.message); }
+    return false;
+  }).finally(() => { saving = null; });
+  return saving;
+}
+
+async function flushDraft() {
+  if (saving && !(await saving)) return false;
+  while (S && dirty && !STATE?.readonly) {
+    if (!(await saveCode())) return false;
+  }
+  return true;
 }
 
 function showTab(name) {
@@ -268,31 +545,32 @@ function showTab(name) {
 $$('.tab').forEach(b => b.onclick = () => showTab(b.dataset.tab));
 
 async function runCode() {
-  if (!S || STATE?.readonly) return;
-  const btn = $('#btnRun'); btn.disabled = true;
+  if (!S || !isCode() || STATE?.readonly) return;
+  const session = S;
+  const btn = $('#btnRun'); btn.dataset.busy = 'yes'; btn.disabled = true;
   showTab('out');
   const out = $('#output');
   out.className = 'console muted'; out.innerHTML = 'Выполняется<span class="caret"></span>';
   $('#runProgress').classList.remove('hidden');
   try {
-    dirty = false;
+    if (!(await flushDraft()) || S !== session) return;
     const r = await api('POST', `/api/sessions/${S.session.id}/run`, { ...codePayload(), stdin: $('#stdin').value });
-    setSaveState('сохранено');
+    if (S !== session) return;
     out.className = 'console';
     out.innerHTML = (r.stdout ? esc(r.stdout) : '') + (r.stderr ? `<span class="err">${esc(r.stderr)}</span>` : '')
       + `\n<span class="${r.exit_code === 0 ? 'ok' : 'err'}">— завершено с кодом ${r.exit_code} за ${r.time} с</span>`;
     if (!r.stdout && !r.stderr && r.exit_code === 0) out.innerHTML = '<span class="muted">(программа ничего не вывела)</span>\n' + out.innerHTML;
   } catch (e) {
     out.className = 'console'; out.innerHTML = `<span class="err">${esc(e.message)}</span>`;
-  } finally { btn.disabled = false; $('#runProgress').classList.add('hidden'); }
+  } finally { delete btn.dataset.busy; btn.disabled = !!STATE?.readonly; $('#runProgress').classList.add('hidden'); }
 }
 
 function renderCases(res, box) {
   const pct = res.total ? Math.round(res.passed / res.total * 100) : 0;
-  box.innerHTML = `<div class="row" style="margin-bottom:12px;align-items:baseline;gap:14px"><span class="num" style="font-size:38px">${pad2(res.passed)}<span class="num dim">/${pad2(res.total)}</span></span><span class="label muted">тестов пройдено</span></div>
+  box.innerHTML = `<div class="row" style="margin-bottom:12px;align-items:baseline;gap:14px"><span class="num" style="font-size:38px">${res.passed}<span class="num dim">/${res.total}</span></span><span class="label muted">тестов пройдено</span></div>
     <div class="meter" style="margin-bottom:14px"><i style="width:${pct}%"></i></div>` + res.cases.map((c, i) => `
     <div class="tcase ${c.ok ? 'ok' : 'bad'} rv" style="--i:${Math.min(i, 6)}">
-      <div class="row"><span class="label">${c.ok ? 'пройден' : 'не пройден'} · тест ${pad2(c.n)}</span>${c.hidden ? '<span class="badge">скрытый</span>' : ''}
+      <div class="row"><span class="label">${c.ok ? 'пройден' : 'не пройден'} · тест ${c.n}</span>${c.hidden ? '<span class="badge">скрытый</span>' : ''}
         ${c.timeout ? '<span class="badge bad">тайм-аут</span>' : ''}<span class="spacer"></span><span class="label muted">${c.time ?? ''} с</span></div>
       ${c.input !== undefined ? `<div class="grid3">
         <div><span class="label muted">Ввод</span><pre>${esc(c.input)}</pre></div>
@@ -303,37 +581,42 @@ function renderCases(res, box) {
 }
 
 async function runTests() {
-  if (!S || STATE?.readonly) return;
-  const btn = $('#btnTest'); btn.disabled = true;
+  if (!S || !isCode() || STATE?.readonly) return;
+  const session = S;
+  const btn = $('#btnTest'); btn.dataset.busy = 'yes'; btn.disabled = true;
   showTab('tests');
   $('#testResults').innerHTML = `<div class="row">${aiMx(4)}<span class="label muted">Тесты выполняются</span></div>`;
   $('#runProgress').classList.remove('hidden');
   try {
-    dirty = false;
+    if (!(await flushDraft()) || S !== session) return;
     const res = await api('POST', `/api/sessions/${S.session.id}/test`, codePayload());
+    if (S !== session) return;
     renderCases(res, $('#testResults'));
   } catch (e) {
     $('#testResults').innerHTML = `<span class="err">${esc(e.message)}</span>`;
-  } finally { btn.disabled = false; $('#runProgress').classList.add('hidden'); }
+  } finally { delete btn.dataset.busy; btn.disabled = !!STATE?.readonly; $('#runProgress').classList.add('hidden'); }
 }
 
 async function submitWork() {
   if (!S) return;
+  const session = S;
   const control = S.task.kind === 'control';
   const ok = await confirmDialog('Сдать работу?',
-    'Код будет проверен на всех тестах, включая скрытые. Вместе с кодом преподаватель увидит историю сессии: правки, диалог с агентом и проверки понимания.'
-    + (control ? '<br><br><b>После сдачи контрольной изменить код будет нельзя.</b>' : '<br><br>После сдачи можно продолжить работу и сдать снова.'),
+    (isCode() ? 'Код пройдёт проверку на тестах задания.' : (hasFiles() ? 'Преподаватель получит вашу работу вместе с файлами задания.' : 'Преподаватель получит ваш итоговый ответ.'))
+    + ' Преподаватель также увидит диалог с агентом.'
+    + (control ? '<br><br><b>После сдачи контрольной изменить работу будет нельзя.</b>' : '<br><br>После сдачи можно продолжить работу и сдать снова.'),
     'Сдать');
-  if (!ok) return;
+  if (!ok || S !== session || !(await flushDraft()) || S !== session) return;
   try {
-    dirty = false;
     const res = await api('POST', `/api/sessions/${S.session.id}/submit`, codePayload());
+    if (S !== session) return;
+    if (control) { await poll(); return; }
     const m = modal(`<span class="eyebrow">Сдача принята</span><h2>Работа сдана</h2>
-      <p class="muted">Оценку выставит преподаватель. Вместе с кодом он увидит историю сессии.</p>
+      <p class="muted">Оценку выставит преподаватель.</p>
       ${res.forbidden?.length ? `<p class="badge warn" style="white-space:normal">В коде есть конструкции, запрещённые в задании: ${esc([...new Set(res.forbidden.map(f => f.title))].join(', '))}</p>` : ''}
       <div id="subCases" style="max-height:340px;overflow:auto"></div>
       <div class="actions"><button data-close>Продолжить работу</button><button class="primary" data-list>К списку заданий</button></div>`, { wide: true });
-    renderCases(res, $('#subCases', m.el));
+    if (isCode()) renderCases(res, $('#subCases', m.el));
     $('[data-list]', m.el).onclick = () => { m.close(); location.hash = ''; };
     poll();
   } catch (e) { toast(e.message, 'bad'); }
@@ -354,38 +637,54 @@ function addMsg(role, text, opts = {}) {
   if (role === 'user') {
     el = h(`<div class="msg user">${esc(text)}</div>`);
   } else {
-    const canInsert = !opts.blocked && ['fragments', 'free'].includes(opts.mode || STATE?.mode || '');
-    const html = renderMd(text, {
-      codeButton: p => {
-        const id = ++codeSeq; codeStore.set(id, p.v);
-        return `<button class="sm insert ${canInsert ? '' : 'hidden'}" data-code="${id}">${icon('insert')}Вставить в редактор</button>`;
-      },
-    });
+    // Показать предложенные файлы как листинги с именем, сохранив экранирование Markdown.
+    const display = text.replace(/^`{3}file:([^\r\n]+)\r?$/gm, (_, path) => path.trim() + '\n\n' + '`'.repeat(3));
+    const html = renderMd(display);
     let note = '';
     if (opts.blocked) note = '<div class="note badge bad">ответ заблокирован проверкой правил</div>';
     else if (opts.rewritten) note = '<div class="note badge warn">ответ переписан проверкой правил</div>';
     el = h(`<div class="msg agent md"><div class="who label">${aiMx(3, true)}агент</div>${html}${note}</div>`);
-    $$('[data-code]', el).forEach(b => b.onclick = () => confirmInsert(codeStore.get(+b.dataset.code)));
+    if (!opts.blocked && isCode()) {
+      $$('.codeblock', el).forEach(block => {
+        const button = h(`<button class="sm insert hidden">${icon('insert')}Вставить в редактор</button>`);
+        button.onclick = () => confirmInsert($('code', block).textContent);
+        block.appendChild(button);
+      });
+    } else if (!opts.blocked) {
+      const button = h('<button class="sm insert hidden">Добавить в мою работу</button>');
+      button.onclick = () => appendAnswer(text);
+      el.appendChild(button);
+      for (const path of opts.files || []) {
+        const apply = h(`<button class="sm apply-file hidden">Сохранить ${esc(path)}</button>`);
+        apply.onclick = () => applyFile(opts.event_id, path);
+        el.appendChild(apply);
+      }
+    }
+
   }
-  $('#chat').appendChild(el); scrollChat();
+  $('#chat').appendChild(el); refreshInsertButtons(); scrollChat();
   return el;
 }
 function scrollChat() { const c = $('#chat'); c.scrollTop = c.scrollHeight; }
 
 function refreshInsertButtons() {
-  const can = ['fragments', 'free'].includes(STATE?.mode);
+  const can = !STATE?.readonly && ['fragments', 'free'].includes(STATE?.mode);
   $$('#chat .msg.agent').forEach(m => {
     if (m.querySelector('.note.bad')) return;
+    $$('.apply-file', m).forEach(b => b.classList.toggle('hidden', !can || STATE.mode !== 'free' || S.task.kind === 'control'));
     $$('.insert', m).forEach(b => b.classList.toggle('hidden', !can));
   });
 }
 
 async function ask(kind = 'ask') {
-  if (!S || STATE?.readonly) return;
+  if (!S || !STATE || asking || STATE.readonly || STATE.mode === 'silent') return;
+  const session = S;
   const input = $('#askInput');
   const text = input.value.trim();
   if (kind === 'ask' && !text) return;
   if (STATE?.pending_check?.blocking) { openCheck(STATE.pending_check); return; }
+  asking = true;
+  $('#chat .starter')?.remove();
   input.value = '';
   addMsg('user', kind === 'explain_error' ? (text || 'Объясни ошибку последнего запуска') : text);
   const typing = h(`<div class="thinking fade">${aiMx(5)}<span class="label">агент думает<span class="caret"></span></span></div>`);
@@ -393,16 +692,23 @@ async function ask(kind = 'ask') {
   $('#askBtn').disabled = true;
   $('#agentMx').classList.remove('idle');
   try {
-    dirty = false;
+    if (!(await flushDraft()) || S !== session) throw new Error('Вопрос не отправлен');
     const r = await api('POST', `/api/sessions/${S.session.id}/agent`, { message: text, kind, ...codePayload() });
     typing.remove();
-    addMsg('agent', r.text, { blocked: r.blocked, rewritten: r.rewritten, mode: r.mode });
+    if (S !== session) return;
+    addMsg('agent', r.text, r);
     if (r.bypass) addSystemMsg('Попытка обойти правила записана в журнал сессии.');
     poll();
   } catch (e) {
     typing.remove();
-    addSystemMsg(e.message);
-  } finally { $('#askBtn').disabled = false; $('#agentMx').classList.add('idle'); }
+    if (S === session) addSystemMsg(e.message);
+  } finally {
+    if (S === session) {
+      asking = false;
+      $('#askBtn').disabled = !!STATE?.readonly || STATE?.mode === 'silent';
+      $('#agentMx').classList.add('idle');
+    }
+  }
 }
 
 $('#askForm').addEventListener('submit', e => { e.preventDefault(); ask('ask'); });
@@ -459,7 +765,7 @@ function openCheck(check) {
   if (checkModal && checkModalId === check.id) return;
   if (checkModal) checkModal.close();
   checkModalId = check.id;
-  if (check.blocking) editor.updateOptions({ readOnly: true });
+  if (check.blocking) setWorkReadonly(true);
   const from = check.source === 'teacher' ? 'Вопрос от преподавателя' : 'Проверка понимания';
   checkModal = modal(`
     <div class="row">${aiMx(5, true)}<span class="label muted">${from}</span></div>
@@ -492,8 +798,7 @@ function openCheck(check) {
       $('.actions', el).appendChild(cont);
       cont.onclick = () => {
         checkModal.close(); checkModal = null; checkModalId = null;
-        if (!STATE?.readonly) editor.updateOptions({ readOnly: false });
-        editor.focus();
+        if (!STATE?.readonly) setWorkReadonly(false);
         poll();
       };
       addSystemMsg(`Проверка понимания: ${g.passed ? 'засчитано' : 'не засчитано'}`);
@@ -507,7 +812,7 @@ function renderPending() {
   const pc = STATE?.pending_check;
   const b = $('#pendingBanner');
   if (pc && !checkModal) {
-    b.innerHTML = `${aiMx(4)}<span>Вас ждёт вопрос по коду</span><span class="spacer"></span><button class="sm primary">Ответить</button>`;
+    b.innerHTML = `${aiMx(4)}<span>Вас ждёт вопрос по работе</span><span class="spacer"></span><button class="sm primary">Ответить</button>`;
     $('button', b).onclick = () => openCheck(pc);
     b.classList.remove('hidden');
   } else b.classList.add('hidden');
@@ -516,16 +821,18 @@ function renderPending() {
 // ------------------------------------------------------------------ опрос состояния (живое управление с пары)
 async function poll() {
   if (!S) return;
+  const session = S;
   let st;
   try { st = await api('GET', `/api/sessions/${S.session.id}/state`); } catch (e) { return; }
+  if (S !== session) return;
   const prevMode = STATE?.mode;
   STATE = st;
   // режим агента
-  $('#modeBadge').textContent = `агент ${MODE_ICONS[st.mode]} · ${st.mode_title}`;
+  $('#modeBadge').textContent = st.mode_title;
   $('#modeBadge').classList.remove('hidden');
   const src = { student: 'изменён лично для вас', live: 'переключён преподавателем на паре', task: 'режим задания' }[st.mode_source];
   if (prevMode !== st.mode || !$('#modeInfo').innerHTML) {
-    $('#modeInfo').innerHTML = `<span class="num">${MODE_ICONS[st.mode]}</span><div><b>${st.mode_title}</b>${esc(MODE_HELP[st.mode])}<span class="label">${src}</span></div>`;
+    $('#modeInfo').innerHTML = `<div><b>${esc(st.mode_title)}</b>${esc(MODE_HELP[st.mode])}<span class="label">${src}</span></div>`;
   }
   if (prevMode && prevMode !== st.mode) {
     const mi = $('#modeInfo'); mi.classList.remove('changed'); void mi.offsetWidth; mi.classList.add('changed');
@@ -536,6 +843,7 @@ async function poll() {
   $('#hintCounter').textContent = st.hint_limit ? `обращений: ${st.hints_used}/${st.hint_limit}` : `обращений: ${st.hints_used}`;
   $('#hintCounter').className = 'badge' + (st.hint_limit && st.hints_used >= st.hint_limit ? ' bad' : '');
   const silent = st.mode === 'silent';
+  $('#chat .starter')?.classList.toggle('hidden', silent || st.readonly);
   $('#askInput').placeholder = silent ? 'Агент в режиме «Молчание»' : 'Вопрос агенту. Enter — отправить, Shift+Enter — новая строка';
   // проверка понимания
   if (st.pending_check) {
@@ -544,8 +852,11 @@ async function poll() {
   renderPending();
   // только чтение
   const ro = st.readonly;
-  if (!checkModal) editor.updateOptions({ readOnly: ro });
-  ['#btnRun', '#btnTest', '#askBtn', '#btnExplainErr'].forEach(s => $(s).disabled = ro);
+  setWorkReadonly(ro || !!st.pending_check?.blocking);
+  $('#askInput').disabled = ro || silent;
+  $('#askBtn').disabled = ro || silent || asking;
+  $('#btnExplainErr').disabled = ro || silent || asking;
+  for (const btn of [$('#btnRun'), $('#btnTest')]) btn.disabled = ro || btn.dataset.busy === 'yes';
   $('#btnSubmit').disabled = ro || (S.task.kind === 'control' && st.status !== 'active');
   updateControl(st);
 }
@@ -558,7 +869,7 @@ function updateControl(st) {
     if (document.fullscreenElement) document.exitFullscreen().catch(() => { });
     const sub = st.submission;
     ov.innerHTML = `<div class="box"><span class="eyebrow">Контрольная работа</span><h1>Работа сдана</h1>
-      <p>${sub ? `Тесты: ${sub.passed} из ${sub.total}. ` : ''}Результат объявит преподаватель.</p>
+      <p>${sub && isCode() ? `Тесты: ${sub.passed} из ${sub.total}. ` : ''}Результат объявит преподаватель.</p>
       <button class="primary" id="ovList">К списку заданий ${icon('arrow')}</button></div>`;
     $('#ovList').onclick = () => location.hash = '';
     ov.classList.remove('hidden'); return;

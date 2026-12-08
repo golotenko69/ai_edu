@@ -3,14 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ИИ-наставник — рабочее место</title>
+<title>G-Mentor — рабочее место</title>
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/common.css">
 <link rel="stylesheet" href="/student.css">
 </head>
 <body>
 <header class="topbar">
-  <a class="brand" href="#" id="toHome"><span class="logo-mx"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>Наставник</a>
+  <a class="brand" href="#" id="toHome"><span class="logo-mx" aria-hidden="true"></span>G-Mentor</a>
   <nav class="crumbs label"><a href="#" id="toList">Задания</a><span id="crumbTask"></span></nav>
   <div class="spacer"></div>
   <a class="btn sm" href="/agent" title="Универсальный ИИ-агент для своих задач и проектов"><span class="ai-mx idle" style="--s:3px"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>ИИ-агент</a>
@@ -26,6 +26,11 @@
 
 <!-- Рабочее место -->
 <main id="workView" class="work hidden">
+  <nav class="work-tabs" aria-label="Области задания">
+    <button data-pane="task">Условие</button>
+    <button data-pane="agent">Чат</button>
+    <button data-pane="result" id="resultTab">Моя работа</button>
+  </nav>
   <aside class="pane task-pane">
     <div class="pane-body" id="taskPane">
       <div>
@@ -34,22 +39,43 @@
       </div>
       <div id="taskDesc" class="task-desc"></div>
       <div id="taskRules"></div>
-      <div>
+      <div id="examples">
         <span class="eyebrow">Примеры</span>
         <div id="taskTests"></div>
       </div>
     </div>
   </aside>
 
+  <aside class="pane agent-pane">
+    <div class="agent-head">
+      <span class="ai-mx idle" id="agentMx" style="--s:5px"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
+      <h3 class="grow">Чат с агентом</h3>
+      <span id="hintCounter" class="badge"></span>
+    </div>
+    <div id="modeInfo" class="mode-info"></div>
+    <div id="pendingBanner" class="pending-banner hidden"></div>
+    <div id="chat" class="chat" role="log" aria-label="История диалога"></div>
+    <form id="askForm" class="ask">
+      <textarea id="askInput" rows="3" placeholder="Вопрос агенту. Enter — отправить, Shift+Enter — новая строка"></textarea>
+      <div class="row">
+        <button class="sm" id="showResult" type="button">Моя работа</button><span class="spacer"></span>
+        <button class="primary" id="askBtn" type="submit">Отправить<svg class="ic" viewBox="0 0 16 16"><path d="M2 8h11M9 4l4 4-4 4"/></svg></button>
+      </div>
+    </form>
+  </aside>
   <section class="pane editor-pane">
+    <div class="result-head">
+      <h3 id="resultTitle">Редактор</h3>
+      <span id="saveState" class="label muted" role="status"></span>
+      <button id="btnSubmit">Сдать работу</button>
+    </div>
+    <div id="codeWork" class="code-work">
     <div class="toolbar">
       <button class="primary" id="btnRun" title="Ctrl+Enter"><svg class="ic" viewBox="0 0 16 16"><path d="M5 3l9 5-9 5z"/></svg>Запустить</button>
       <button id="btnTest"><svg class="ic" viewBox="0 0 16 16"><path d="M2.5 4.5h3M2.5 8h3M2.5 11.5h3M8 4.5l1 1 2-2M8 8h5.5M8 11.5h5.5"/></svg>Тесты</button>
       <span class="sep"></span>
       <span class="legend label"><span class="sw sw-agent"></span>строки агента</span>
-      <div class="spacer"></div>
-      <span id="saveState" class="label muted"></span>
-      <button id="btnSubmit"><svg class="ic" viewBox="0 0 16 16"><path d="M2 8h11M9 4l4 4-4 4"/></svg>Сдать работу</button>
+
     </div>
     <div id="editor" class="editor"></div>
     <div class="bottom">
@@ -65,25 +91,25 @@
       <div class="tab-body hidden" data-body="in"><textarea id="stdin" class="mono console-in" placeholder="Данные, которые программа прочитает через input() / cin"></textarea></div>
       <div class="tab-body hidden" data-body="tests"><div id="testResults" class="console"><span class="muted">Тесты ещё не запускались.</span></div></div>
     </div>
+    </div>
+    <div id="textWork" class="text-work hidden">
+      <label class="field"><span id="answerLabel">Итоговый ответ</span>
+        <textarea id="answer" rows="9" maxlength="199999"></textarea>
+      </label>
+      <button id="exportWork" class="hidden"></button>
+      <section id="fileSection" class="hidden">
+        <div class="files-head"><h3>Файлы задания</h3><button class="sm" id="newFile">Создать файл</button></div>
+        <div id="fileList"></div>
+        <div id="projectRun" class="project-run hidden">
+          <label class="field"><span>Запускаемый файл</span><select id="entryFile"></select></label>
+          <label class="field"><span>Ввод программы</span><textarea id="projectInput" class="mono" rows="2"></textarea></label>
+          <button id="runProject">Запустить</button>
+          <pre id="projectOutput" aria-live="polite"></pre>
+        </div>
+      </section>
+    </div>
   </section>
 
-  <aside class="pane agent-pane">
-    <div class="agent-head">
-      <span class="ai-mx idle" id="agentMx" style="--s:5px"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
-      <h3 class="grow">ИИ-агент</h3>
-      <span id="hintCounter" class="badge"></span>
-    </div>
-    <div id="modeInfo" class="mode-info"></div>
-    <div id="pendingBanner" class="pending-banner hidden"></div>
-    <div id="chat" class="chat"></div>
-    <form id="askForm" class="ask">
-      <textarea id="askInput" rows="3" placeholder="Вопрос агенту. Enter — отправить, Shift+Enter — новая строка"></textarea>
-      <div class="row">
-        <span class="label muted grow">Агент видит задание и ваш код</span>
-        <button class="primary" id="askBtn" type="submit">Отправить<svg class="ic" viewBox="0 0 16 16"><path d="M2 8h11M9 4l4 4-4 4"/></svg></button>
-      </div>
-    </form>
-  </aside>
 </main>
 
 <!-- Оверлей контрольной -->

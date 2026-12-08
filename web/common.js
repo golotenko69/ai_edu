@@ -2,7 +2,7 @@
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
-async function api(method, url, body) {
+async function api(method, url, body, { blob = false } = {}) {
   const opts = { method, headers: {}, credentials: 'same-origin' };
   // токен вкладки: позволяет держать открытыми студента и преподавателя в одном браузере
   let tabToken = null;
@@ -13,7 +13,7 @@ async function api(method, url, body) {
     opts.body = JSON.stringify(body);
   }
   let res;
-  const quiet = /\/(state|live)$/.test(url);
+  const quiet = /\/(state|live|activity)$|\/ws\/runs\//.test(url);
   if (!quiet) loadbar(1);
   try {
     res = await fetch(url, opts);
@@ -24,13 +24,25 @@ async function api(method, url, body) {
   }
   let data = null;
   const ct = res.headers.get('Content-Type') || '';
-  if (ct.includes('application/json')) data = await res.json();
+  if ((!blob || !res.ok) && ct.includes('application/json')) data = await res.json();
   if (res.status === 401 && !url.endsWith('/api/login') && location.pathname !== '/' && location.pathname !== '/index.html') {
     location.href = '/';
     throw new Error('Требуется вход');
   }
   if (!res.ok) throw new Error((data && data.error) || ('Ошибка ' + res.status));
-  return data;
+  return blob ? res.blob() : data;
+}
+
+async function downloadFile(url, filename) {
+  const file = await api('GET', url, undefined, { blob: true });
+  const objectUrl = URL.createObjectURL(file);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
 }
 
 // ---------------------------------------------------------------- прогресс-полоса запросов
@@ -46,6 +58,12 @@ function loadbar(delta) {
 
 // ---------------------------------------------------------------- графика: иконки, матрица ИИ, курсор
 const ICON_PATHS = {
+  sun: 'M8 1v1M8 14v1M1 8h1M14 8h1M3 3l.7.7M12.3 12.3l.7.7M3 13l.7-.7M12.3 3.7l.7-.7M11.5 8a3.5 3.5 0 11-7 0 3.5 3.5 0 017 0',
+  moon: 'M7 2a6 6 0 107 7A5.5 5.5 0 017 2Z',
+  folder: 'M1.5 3h5l1.5 2h6.5v8h-13z',
+  menu: 'M1.5 2.5h13v11h-13zM6 3v10',
+  search: 'M11 6.5a4.5 4.5 0 11-9 0 4.5 4.5 0 019 0M10 10l4 4',
+  chat: 'M2 2.5h12v9H7l-4 2.5v-2.5H2z',
   play: 'M5 3l9 5-9 5z',
   check: 'M2.5 8.5l3.5 3.5 7.5-8',
   send: 'M2 8h11M9 4l4 4-4 4',
@@ -78,7 +96,7 @@ function icon(name, cls = '') {
 function aiMx(size = 5, idle = false) {
   return `<span class="ai-mx ${idle ? 'idle' : ''}" style="--s:${size}px" aria-hidden="true">${'<i></i>'.repeat(9)}</span>`;
 }
-function logoMx() { return `<span class="logo-mx" aria-hidden="true">${'<i></i>'.repeat(9)}</span>`; }
+function logoMx() { return '<span class="logo-mx" aria-hidden="true"></span>'; }
 const LOADING = (text = 'Загрузка') => `<div class="empty">${aiMx(7)}<span class="label">${esc(text)}</span></div>`;
 
 // каскадное появление: дети контейнера получают --i (шаг 150 мс)
@@ -88,7 +106,6 @@ function stagger(root, max = 8) {
   Array.from(root.children).forEach((c, i) => c.style.setProperty('--i', Math.min(i, max)));
   return root;
 }
-function pad2(n) { return String(n).padStart(2, '0'); }
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -179,16 +196,15 @@ function ago(ts) {
 }
 
 const MODE_TITLES = { silent: 'Молчание', explain: 'Объяснение', hints: 'Подсказки', fragments: 'Фрагменты', free: 'Свободный' };
-// режимы нумеруются по нарастанию свободы агента — номер служит графическим элементом
-const MODE_ICONS = { silent: '01', explain: '02', hints: '03', fragments: '04', free: '05' };
+const TASK_FORMAT_TITLES = { code: 'Программа', discussion: 'Обсуждение', project: 'Проект', document: 'Документ', presentation: 'Презентация' };
 const MODE_HELP = {
   silent: 'Агент не отвечает, работа только записывается',
-  explain: 'Объясняет понятия и ошибки, код не пишет',
+  explain: 'Объясняет понятия, разбирает примеры и помогает найти ошибку',
   hints: 'Наводящие вопросы и пошаговые подсказки',
-  fragments: 'Пишет небольшие фрагменты кода с проверкой понимания',
-  free: 'Пишет код без ограничений',
+  fragments: 'Помогает подготовить отдельные фрагменты работы',
+  free: 'Может предложить полный вариант решения',
 };
-const LANG_TITLES = { python: 'Python', cpp: 'C++' };
+const LANG_TITLES = { python: 'Python', cpp: 'C++', empty: 'Чистый проект' };
 
 function modal(html, { wide = false, closable = true } = {}) {
   const back = h(`<div class="modal-back"><div class="modal ${wide ? 'wide' : ''}">${html}</div></div>`);

@@ -17,7 +17,7 @@ import re
 import urllib.error
 import urllib.request
 
-from . import db
+from . import db, model_services
 
 import os
 
@@ -83,13 +83,20 @@ def _strip_think(text):
 
 
 def _http_json(url, payload=None, api_key="", timeout=60):
+    try:
+        model_services.ensure_gigachat(url)
+    except model_services.ModelServiceError as e:
+        raise LLMError(str(e)) from e
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(url, data=data, method="POST" if data else "GET")
     req.add_header("Content-Type", "application/json")
     if api_key:
         req.add_header("Authorization", "Bearer " + api_key)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        # Системный прокси/VPN не должен перехватывать запросы к локальной модели.
+        open_url = (urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+                    if model_services.is_loopback_url(url) else urllib.request.urlopen)
+        with open_url(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", "replace")[:500]

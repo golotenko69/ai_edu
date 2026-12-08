@@ -1,9 +1,10 @@
-"""Десктопная версия «ИИ-наставника».
+"""Десктопная версия «G-Mentor».
 
 Запускается ярлыком с рабочего стола (pythonw — без консольного окна):
   1. поднимает локальный сервер платформы (данные — в папке data/ проекта) на своём порту 8040;
      если он уже запущен (второе окно) — подключается к нему;
-  2. если используется локальная модель Ollama и она не запущена — запускает Ollama;
+  2. запускает настроенный прокси GigaChat и дожидается готовности;
+     если используется локальная Ollama — запускает Ollama;
   3. открывает платформу отдельным окном приложения (Microsoft Edge / Chrome в режиме --app),
      со своим профилем — без адресной строки и вкладок;
   4. когда окно закрыто — останавливает сервер, если запускал его сам.
@@ -74,7 +75,7 @@ def message(text):
         from tkinter import messagebox
         root = tkinter.Tk()
         root.withdraw()
-        messagebox.showerror("ИИ-наставник", text)
+        messagebox.showerror("G-Mentor", text)
         root.destroy()
     except Exception:
         log("ERROR " + text)
@@ -149,6 +150,15 @@ def alive_api(url):
         return False
 
 
+def ensure_gigachat():
+    from server import db, llm, model_services
+    db.init()
+    for role in ("main", "checker"):
+        cfg = llm.role_config(role)
+        if cfg.get("provider") == "openai" and model_services.ensure_gigachat(cfg.get("base_url", "")):
+            log(f"GigaChat proxy ready ({role})")
+
+
 def main():
     global PORT, URL
     own_server = False
@@ -173,6 +183,11 @@ def main():
     else:
         log(f"connected to running platform {URL}")
     if not EXTERNAL_URL:
+        try:
+            ensure_gigachat()
+        except Exception as e:
+            log(f"GigaChat startup error: {e}")
+            message(f"Не удалось подключить GigaChat: {e}")
         threading.Thread(target=ensure_ollama, daemon=True).start()
 
     browser = find_browser()

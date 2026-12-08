@@ -8,7 +8,6 @@ const WS_HELP = {
   hints: 'Читает проект и запускает код, ведёт наводящими вопросами. Файлы не меняет.',
   agent: 'Полноценный агент: создаёт и правит файлы, запускает, отлаживает, доводит задачу до конца.',
 };
-const WS_NUM = { explain: '01', hints: '02', agent: '03' };
 const TOOL_RU = { list_files: 'файлы', read_file: 'чтение', search: 'поиск', run_file: 'запуск',
   write_file: 'запись', replace_in_file: 'правка', delete_file: 'удаление' };
 const TOOL_IC = { list_files: 'doc', read_file: 'eye', search: 'eye', run_file: 'play', write_file: 'edit',
@@ -17,7 +16,7 @@ const TOOL_IC = { list_files: 'doc', read_file: 'eye', search: 'eye', run_file: 
 (async function init() {
   try { ME = (await api('GET', '/api/me')).user; } catch (e) { location.href = '/'; return; }
   $('#userName').textContent = ME.name + (ME.group ? ' · ' + ME.group : '');
-  const back = ME.role === 'student' ? '<a href="/student">Задания</a>' : '<a href="/teacher">Панель</a>';
+  const back = ME.role === 'student' ? '<a href="/student.html">Задания</a>' : '<a href="/teacher">Панель</a>';
   $('#topnav').innerHTML = `<a href="/agent" class="active">Агент</a>${back}`;
   $('#btnNewFile').innerHTML = icon('plus') + 'Файл';
   $('#btnSave').innerHTML = icon('check') + 'Сохранить';
@@ -47,20 +46,20 @@ async function showHome() {
   const isStudent = ME.role === 'student';
   home.innerHTML = `<div class="wrap">
     <section class="hero">
-      <div class="t"><span class="eyebrow">Универсальный ИИ-агент</span>
-        <h1>Любая задача по коду: от вопроса до проекта<span class="caret"></span></h1>
+      <div class="t">
+        <h1>Мои проекты</h1>
         <p>Агент работает с файлами проекта: читает, запускает, ищет ошибки${cap === 'agent' ? ', пишет и правит код' : ''}. ${isStudent ? 'Границы его помощи задаёт преподаватель.' : 'Режим агента вы выбираете сами для каждого проекта.'}</p></div>
-      <div class="side"><span class="num">${pad2(LIST.projects.length)}</span><span class="label muted">проектов</span></div>
+      <div class="side"><span class="num">${LIST.projects.length}</span><span class="label muted">проектов</span></div>
     </section>
-    <div class="modes-strip">${Object.keys(WS_NUM).map(m => `
-      <div class="${(isStudent ? m === cap : true) ? 'on' : ''}"><span class="num">${WS_NUM[m]}</span><b>${LIST.modes[m]}</b><p>${WS_HELP[m]}</p>
+    <div class="modes-strip">${Object.keys(WS_HELP).map(m => `
+      <div class="${(isStudent ? m === cap : true) ? 'on' : ''}"><b>${LIST.modes[m]}</b><p>${WS_HELP[m]}</p>
         ${isStudent && m === cap ? '<span class="badge ok lock">ваш режим</span>' : ''}
         ${isStudent && m !== cap ? '<span class="badge lock">задаёт преподаватель</span>' : ''}</div>`).join('')}
     </div>
     <span class="eyebrow">Новый проект</span>
     <form class="new-proj" id="newProj">
       <input id="npTitle" placeholder="Название: например, «Парсер расписания» или «Курсовая: банк»" required>
-      <select id="npLang"><option value="python">Python</option><option value="cpp">C++</option><option value="empty">Пустой</option></select>
+      <select id="npLang" aria-label="Шаблон проекта"><option value="empty">Чистый проект</option><option value="python">Python</option><option value="cpp">C++</option></select>
       <button class="primary" type="submit">${icon('plus')}Создать</button>
     </form>
     <div class="proj-list" id="projList"></div>
@@ -68,10 +67,9 @@ async function showHome() {
     <div class="ideas" id="ideas"></div>
   </div>`;
   const list = $('#projList');
-  if (!LIST.projects.length) list.innerHTML = '<div class="empty">Проектов пока нет. Создайте первый — агент поможет с любой задачей.</div>';
-  LIST.projects.forEach((p, i) => {
+  if (!LIST.projects.length) list.innerHTML = '<div class="empty">Проектов пока нет.</div>';
+  LIST.projects.forEach(p => {
     const row = h(`<div class="proj-row">
-      <span class="num">${pad2(i + 1)}</span>
       <div><div class="title">${esc(p.title)}</div><div class="label muted">${LANG_TITLES[p.language] || p.language} · ${p.files} файлов</div></div>
       <div class="meta label muted">${p.requests} запросов<br>${ago(p.updated_at)}</div>
       <div class="mode"><span class="badge">${esc(LIST.modes[p.mode || cap] || '')}</span></div>
@@ -86,18 +84,15 @@ async function showHome() {
     location.hash = '#p/' + r.id;
   };
   const ideas = [
-    ['Разобраться', 'Объясни, как работает рекурсия, на примере обхода папок'],
-    ['Отладка', 'Программа падает с ошибкой — найди причину и объясни'],
-    ['Проект', 'Сделай консольный трекер задач с сохранением в файл'],
-    ['Ревью', 'Проверь мой код: стиль, ошибки, что можно улучшить'],
-    ['Алгоритмы', 'Сравни сортировку пузырьком и быструю сортировку на тестах'],
-    ['Курсовая', 'Помоги спланировать структуру курсового проекта'],
+    ['Архитектура', 'Помоги выбрать компоненты сервиса бронирования аудиторий и распределить между ними обязанности', 'empty'],
+    ['Доклад', 'Помоги составить план доклада о доступной городской среде и подобрать примеры для аудитории', 'empty'],
+    ['Программа', 'Помоги написать и проверить консольный трекер задач с сохранением в файл', 'python'],
   ];
   const box = $('#ideas');
-  ideas.forEach(([k, t], i) => {
-    const b = h(`<button><span class="label">${pad2(i + 1)} · ${k}</span>${esc(t)}</button>`);
+  ideas.forEach(([k, t, language]) => {
+    const b = h(`<button><span class="label">${k}</span>${esc(t)}</button>`);
     b.onclick = async () => {
-      const r = await api('POST', '/api/ws/projects', { title: k + ': ' + t.slice(0, 40), language: 'python' });
+      const r = await api('POST', '/api/ws/projects', { title: k + ': ' + t.slice(0, 40), language });
       sessionStorage.setItem('aiedu_firstmsg', t);
       location.hash = '#p/' + r.id;
     };
@@ -123,9 +118,10 @@ async function openProject(id) {
   await ensureEditor();
   const first = P.files.find(f => /\.(py|cpp)$/.test(f.path)) || P.files[0];
   curPath = null;
+  $('#btnRun').disabled = true;
   if (first) await openFile(first.path); else { editor.setValue(''); $('#curFile').textContent = 'нет файлов'; }
   const ro = P.readonly;
-  ['#askInput', '#askBtn', '#btnSave', '#btnRun', '#btnNewFile'].forEach(s => $(s).disabled = ro);
+  ['#askInput', '#askBtn', '#btnSave', '#btnNewFile'].forEach(s => $(s).disabled = ro);
   editor.updateOptions({ readOnly: ro });
   $('#askHint').textContent = ro ? 'Просмотр: проект принадлежит студенту' : 'Агент видит все файлы проекта';
   if (P.active_run) attachRun(P.active_run);
@@ -135,12 +131,12 @@ async function openProject(id) {
 
 function renderMode() {
   const m = P.effective_mode;
-  $('#modeBadge').textContent = `агент ${WS_NUM[m]} · ${P.modes[m]}`;
+  $('#modeBadge').textContent = `Агент · ${P.modes[m]}`;
   $('#modeBadge').classList.remove('hidden');
-  $('#modeInfo').innerHTML = `<span class="num">${WS_NUM[m]}</span><div><b>${P.modes[m]}</b>${esc(WS_HELP[m])}${!P.can_choose && !P.readonly ? '<div class="label" style="margin-top:4px">режим задаёт преподаватель</div>' : ''}</div>`;
+  $('#modeInfo').innerHTML = `<div><b>${P.modes[m]}</b>${esc(WS_HELP[m])}${!P.can_choose && !P.readonly ? '<div class="label" style="margin-top:4px">режим задаёт преподаватель</div>' : ''}</div>`;
   const box = $('#modeBox');
   if (P.can_choose) {
-    box.innerHTML = `<select id="modeSel" title="Режим агента для проекта">${Object.keys(P.modes).map(k => `<option value="${k}" ${k === m ? 'selected' : ''}>${WS_NUM[k]} ${P.modes[k]}</option>`).join('')}</select>`;
+    box.innerHTML = `<select id="modeSel" title="Режим агента для проекта">${Object.keys(P.modes).map(k => `<option value="${k}" ${k === m ? 'selected' : ''}>${P.modes[k]}</option>`).join('')}</select>`;
     $('#modeSel').onchange = async e => {
       await api('PUT', `/api/ws/projects/${P.id}`, { mode: e.target.value });
       P.effective_mode = e.target.value; P.mode = e.target.value;
@@ -329,8 +325,8 @@ function renderQuick() {
   if (P.readonly) { q.innerHTML = ''; return; }
   const m = P.effective_mode;
   const items = m === 'agent'
-    ? ['Изучи проект и предложи план', 'Запусти и исправь ошибки', 'Добавь тесты', 'Объясни, что ты изменил']
-    : ['Объясни, как устроен проект', 'Почему программа падает?', 'Сделай ревью кода', 'С чего мне начать?'];
+    ? ['Изучи файлы и предложи план', 'Подготовь черновик', 'Проверь результат']
+    : ['Объясни основные понятия', 'Что нужно уточнить?', 'Проверь ход рассуждений'];
   q.innerHTML = items.map(t => `<button type="button">${esc(t)}</button>`).join('');
   $$('button', q).forEach(b => b.onclick = () => { $('#askInput').value = b.textContent; $('#askInput').focus(); });
 }

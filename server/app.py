@@ -9,14 +9,16 @@ import mimetypes
 import os
 import re
 import threading
+import ssl
 import time
 import traceback
 import urllib.parse
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import agent, analysis, auth, db, llm, runner, seed, workspace as ws
+from . import agent, analysis, auth, db, exports, llm, runner, seed, task_files, local_agent, workspace as ws
 
+ARCHIVE = os.environ.get("AIEDU_ARCHIVE") == "1"
 PUBLIC = os.environ.get("AIEDU_PUBLIC") == "1"
 WEB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web")
 COOKIE = "aiedu_token"
@@ -59,7 +61,8 @@ def task_for_student(task):
     tests = agent.task_tests(task)
     return {
         "id": task["id"], "title": task["title"], "description": task["description"],
-        "language": task["language"], "starter_code": task["starter_code"], "kind": task["kind"],
+        "format": task["format"], "language": task["language"], "starter_code": task["starter_code"],
+        "kind": task["kind"],
         "control_active": bool(task["control_active"]),
         "rules": {"forbidden": [{"key": f, "title": analysis.construct_title(f)} for f in rules["forbidden"]],
                   "hint_limit": rules["hint_limit"], "understanding": rules["understanding"],
@@ -127,9 +130,16 @@ def is_online(sid):
 
 @route("POST", "/api/login")
 def api_login(req, body, user):
+    require(isinstance(body.get("login"), str) and isinstance(body.get("password"), str), 400, "Введите логин и пароль")
+    if req.client_address[0] not in ("127.0.0.1", "::1") or req.headers.get("X-Forwarded-For") or PUBLIC:
+        demo = {"teacher": "teacher", "admin": "admin", **{f"student{i}": "student" for i in range(1, 5)}}
+        require(demo.get(body.get("login", "").strip()) != body.get("password", ""),
+                403, "Демо-пароли разрешены только на самом сервере. Используйте отдельную учётную запись.")
     token, u = auth.login(body.get("login", ""), body.get("password", ""))
     require(token, 401, "Неверный логин или пароль")
     req.set_cookie = f"{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={auth.TOKEN_TTL}"
+    if isinstance(req.connection, ssl.SSLSocket):
+        req.set_cookie += "; Secure"
     return {"user": u, "token": token}
 
 
@@ -157,9 +167,10 @@ def student_tasks(req, body, user):
         for t in tasks:
             s = db.q1("SELECT * FROM sessions WHERE user_id=? AND task_id=? ORDER BY id DESC LIMIT 1",
                       (user["id"], t["id"]))
-            sub = db.q1("SELECT passed, total, grade FROM submissions WHERE user_id=? AND task_id=? "
+            sub = db.q1("SELECT passed, total, grade, comment FROM submissions WHERE user_id=? AND task_id=? "
                         "ORDER BY id DESC LIMIT 1", (user["id"], t["id"]))
-            items.append({"id": t["id"], "title": t["title"], "language": t["language"], "kind": t["kind"],
+            items.append({"id": t["id"], "title": t["title"], "format": t["format"],
+                          "language": t["language"], "kind": t["kind"],
                           "mode": t["live_mode"] or t["mode"], "control_active": bool(t["control_active"]),
                           "started": bool(s), "submission": sub})
         out.append({"id": c["id"], "title": c["title"], "description": c["description"], "tasks": items})
@@ -188,11 +199,12 @@ def student_open_session(req, body, user, tid):
                   " ORDER BY id", (s["id"],)):
         p = jload(e["payload"], {})
         messages.append({"role": "user" if e["type"] == "chat_user" else "agent", "text": p.get("text", ""),
+                         "event_id": e["id"], "files": p.get("files", []) if e["type"] == "chat_agent" else [],
                          "ts": e["ts"], "blocked": p.get("blocked"), "rewritten": p.get("rewritten")})
     return {"session": {"id": s["id"], "code": s["code"], "agent_lines": jload(s["agent_lines"], []),
                         "status": s["status"]},
             "task": task_for_student(task), "messages": messages,
-            "languages": runner.languages_status()}
+            "languages": runner.languages_status() if task["format"] == "code" else {}}
 
 
 @route("GET", r"/api/sessions/(\d+)/state", role="student")
@@ -209,7 +221,7 @@ def session_state(req, body, user, sid):
         "mode_source": "student" if s["mode_override"] else ("live" if task["live_mode"] else "task"),
         "hints_used": s["hints_used"], "hint_limit": rules["hint_limit"],
         "pending_check": check_public(pending_check(s["id"]), task),
-        "kind": task["kind"], "control_active": bool(task["control_active"]),
+        "format": task["format"], "kind": task["kind"], "control_active": bool(task["control_active"]),
         "readonly": session_readonly(s, task), "status": s["status"], "submission": sub,
     }
 
@@ -219,30 +231,39 @@ def session_code(req, body, user, sid):
     s = get_session_owned(user, int(sid))
     task = get_task(s["task_id"])
     require(not session_readonly(s, task), 409, "Работа закрыта для изменений")
-    code = body.get("code", "")
-    require(isinstance(code, str) and len(code) < 200_000, 400, "Слишком большой код")
-    lines = [int(x) for x in body.get("agent_lines", []) if isinstance(x, int)][:5000]
-    if code != s["code"] or json.dumps(lines) != s["agent_lines"]:
-        db.ex("UPDATE sessions SET code=?, agent_lines=? WHERE id=?", (code, json.dumps(lines), s["id"]))
-        db.log_event(s["id"], "code_snapshot", {"code": code, "agent_lines": lines})
+    _save_code(s, task, body)
     return {"ok": True}
 
 
 def _save_code(s, task, body):
-    if "code" in body and not session_readonly(s, task):
-        code = body["code"]
-        lines = [int(x) for x in body.get("agent_lines", []) if isinstance(x, int)]
-        if code != s["code"]:
+    if "code" not in body:
+        return
+    code = body["code"]
+    require(isinstance(code, str) and len(code) < 200_000, 400, "Слишком большой текст работы")
+    lines = [int(x) for x in body.get("agent_lines", []) if isinstance(x, int)][:5000]
+    conn = db.connect()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        current = db.q1("SELECT * FROM sessions WHERE id=?", (s["id"],))
+        require(current and not session_readonly(current, get_task(task["id"])), 409, "Работа закрыта для изменений")
+        if code != current["code"] or json.dumps(lines) != current["agent_lines"]:
+            check = check_public(pending_check(s["id"]), task)
+            require(not check or not check["blocking"], 409, "Сначала ответьте на вопрос проверки понимания")
             db.ex("UPDATE sessions SET code=?, agent_lines=? WHERE id=?", (code, json.dumps(lines), s["id"]))
             db.log_event(s["id"], "code_snapshot", {"code": code, "agent_lines": lines})
-            s["code"] = code
-            s["agent_lines"] = json.dumps(lines)
+        conn.commit()
+        s["code"] = code
+        s["agent_lines"] = json.dumps(lines)
+    except Exception:
+        conn.rollback()
+        raise
 
 
 @route("POST", r"/api/sessions/(\d+)/run", role="student")
 def session_run(req, body, user, sid):
     s = get_session_owned(user, int(sid))
     task = get_task(s["task_id"])
+    require(task["format"] == "code", 400, "Запуск доступен в заданиях с программой")
     require(not session_readonly(s, task), 409, "Работа закрыта")
     _save_code(s, task, body)
     stdin = str(body.get("stdin", ""))[:100_000]
@@ -258,6 +279,7 @@ def session_run(req, body, user, sid):
 def session_test(req, body, user, sid):
     s = get_session_owned(user, int(sid))
     task = get_task(s["task_id"])
+    require(task["format"] == "code", 400, "Автотесты доступны в заданиях с программой")
     require(not session_readonly(s, task), 409, "Работа закрыта")
     _save_code(s, task, body)
     res = runner.run_tests(s["code"], task["language"], agent.task_tests(task))
@@ -287,7 +309,7 @@ def session_insert(req, body, user, sid):
     task = get_task(s["task_id"])
     require(not session_readonly(s, task), 409, "Работа закрыта")
     mode = agent.effective_mode(s, task)
-    require(mode in ("fragments", "free"), 403, "В текущем режиме агенту нельзя вставлять код")
+    require(mode in ("fragments", "free"), 403, "В этом режиме нельзя вставлять фрагменты агента")
     fragment = str(body.get("fragment", ""))[:20000]
     _save_code(s, task, body)
     db.log_event(s["id"], "agent_insert", {"fragment": fragment, "from": body.get("from_line"),
@@ -341,31 +363,65 @@ def session_event(req, body, user, sid):
 def session_submit(req, body, user, sid):
     s = get_session_owned(user, int(sid))
     task = get_task(s["task_id"])
-    if task["kind"] == "control":
-        require(s["status"] not in ("submitted", "closed"), 409, "Контрольная уже сдана")
-    _save_code(s, task, body) if not session_readonly(s, task) else None
+    require(not session_readonly(s, task), 409, "Работа закрыта для сдачи")
+    _save_code(s, task, body)
     return _do_submit(s, task)
 
 
 def _do_submit(s, task, auto=False):
     tests = agent.task_tests(task)
-    res = runner.run_tests(s["code"], task["language"], tests, reveal_hidden=True)
-    rules = agent.task_rules(task)
-    res["forbidden_in_student_code"] = analysis.find_forbidden(s["code"], rules["forbidden"], task["language"])
+    manual = task["format"] != "code"
+    if manual:
+        res = {"passed": 0, "total": 0, "cases": [], "forbidden_in_student_code": []}
+    else:
+        res = runner.run_tests(s["code"], task["language"], tests, reveal_hidden=True)
+        rules = agent.task_rules(task)
+        res["forbidden_in_student_code"] = analysis.find_forbidden(s["code"], rules["forbidden"], task["language"])
+    res["manual_review"] = manual
+    res["format"] = task["format"]
     res["metrics"] = agent.session_metrics(s)
     res["auto"] = auto
-    sub_id = db.ex("INSERT INTO submissions (session_id, user_id, task_id, code, results, passed, total, created_at)"
-                   " VALUES (?,?,?,?,?,?,?,?)", (s["id"], s["user_id"], task["id"], s["code"],
-                                                 json.dumps(res, ensure_ascii=False), res["passed"], res["total"],
-                                                 time.time()))
-    status = "closed" if task["kind"] == "control" else "submitted"
-    db.ex("UPDATE sessions SET status=?, ended_at=? WHERE id=?", (status, time.time(), s["id"]))
-    db.log_event(s["id"], "submit", {"submission_id": sub_id, "passed": res["passed"], "total": res["total"],
-                                     "auto": auto})
-    # студенту не показываем детали скрытых тестов
-    public = runner.run_tests(s["code"], task["language"], tests) if any(t.get("hidden") for t in tests) else res
-    return {"submission_id": sub_id, "passed": res["passed"], "total": res["total"], "cases": public["cases"],
-            "forbidden": res["forbidden_in_student_code"]}
+    conn = db.connect()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        # Файлы копирует триггер на INSERT. Валидация, снимок и закрытие работы атомарны.
+        current = db.q1("SELECT * FROM sessions WHERE id=?", (s["id"],))
+        require(current, 404, "Сессия не найдена")
+        task = get_task(s["task_id"])
+        if auto:
+            if current["status"] != "active" or task["control_active"]:
+                conn.rollback()
+                return None
+        else:
+            require(not session_readonly(current, task), 409, "Работа закрыта для сдачи")
+            check = check_public(pending_check(s["id"]), task)
+            require(not check or not check["blocking"], 409, "Сначала ответьте на вопрос проверки понимания")
+        if manual:
+            require(auto or current["code"].strip() or (task["format"] == "project" and task_files.list_files(s["id"])),
+                    400, "Добавьте результат работы перед сдачей")
+        else:
+            require(current["code"] == s["code"], 409, "Код изменился во время проверки. Повторите сдачу.")
+        now = time.time()
+        sub_id = db.ex("INSERT INTO submissions (session_id, user_id, task_id, code, results, passed, total, created_at)"
+                       " VALUES (?,?,?,?,?,?,?,?)", (s["id"], s["user_id"], task["id"], current["code"],
+                                                     json.dumps(res, ensure_ascii=False), res["passed"], res["total"], now))
+        status = "closed" if task["kind"] == "control" else "submitted"
+        db.ex("UPDATE sessions SET status=?, ended_at=? WHERE id=?", (status, now, s["id"]))
+        db.log_event(s["id"], "submit", {"submission_id": sub_id, "passed": res["passed"], "total": res["total"],
+                                         "auto": auto})
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    cases = []
+    for case in res["cases"]:
+        if case.get("hidden"):
+            case = {k: case[k] for k in ("n", "ok", "hidden", "time", "timeout") if k in case}
+            if not case["ok"]:
+                case["stderr"] = "Скрытый тест не пройден"
+        cases.append(case)
+    return {"submission_id": sub_id, "passed": res["passed"], "total": res["total"], "cases": cases,
+            "forbidden": res["forbidden_in_student_code"], "manual_review": manual}
 
 
 # ======================================================================== teacher
@@ -373,14 +429,21 @@ def _do_submit(s, task, auto=False):
 @route("GET", "/api/teacher/overview", role="teacher")
 def teacher_overview(req, body, user):
     courses = db.q("SELECT c.*, g.name AS group_name FROM courses c LEFT JOIN groups g ON g.id=c.group_id "
-                   "ORDER BY c.id")
+                   "WHERE c.teacher_id=? OR ?='admin' ORDER BY c.id", (user["id"], user["role"]))
     for c in courses:
-        c["tasks"] = db.q("SELECT id, title, language, mode, live_mode, kind, control_active, position "
+        c["lessons"] = db.q("SELECT * FROM lessons WHERE course_id=? ORDER BY id", (c["id"],))
+        c["group_mode"] = ws.max_mode_for({"role": "student", "group_id": c["group_id"]})
+        for lesson in c["lessons"]:
+            lesson["effective_mode"] = local_agent.lesson_mode(lesson, c["group_mode"])
+        if not ARCHIVE:
+            c["tasks"] = []
+            continue
+        c["tasks"] = db.q("SELECT id, title, format, language, mode, live_mode, kind, control_active, position "
                           "FROM tasks WHERE course_id=? ORDER BY position, id", (c["id"],))
     groups = db.q("SELECT g.*, (SELECT COUNT(*) FROM users u WHERE u.group_id=g.id AND u.role='student') AS students "
                   "FROM groups g ORDER BY name")
-    return {"courses": courses, "groups": groups, "modes": agent.MODES, "constructs": analysis.CONSTRUCTS,
-            "languages": runner.languages_status(), "llm_mock": llm.is_mock("main")}
+    return {"courses": courses, "groups": groups, "archive": ARCHIVE, "modes": agent.MODES, "constructs": analysis.CONSTRUCTS,
+            "languages": runner.languages_status() if ARCHIVE else {}, "llm_mock": llm.is_mock("main")}
 
 
 @route("POST", "/api/teacher/courses", role="teacher")
@@ -394,15 +457,13 @@ def course_create(req, body, user):
 
 @route("GET", r"/api/teacher/courses/(\d+)", role="teacher")
 def course_get(req, body, user, cid):
-    c = db.q1("SELECT * FROM courses WHERE id=?", (int(cid),))
-    require(c, 404, "Курс не найден")
+    c = managed_course(user, cid)
     return c
 
 
 @route("PUT", r"/api/teacher/courses/(\d+)", role="teacher")
 def course_update(req, body, user, cid):
-    c = db.q1("SELECT * FROM courses WHERE id=?", (int(cid),))
-    require(c, 404, "Курс не найден")
+    c = managed_course(user, cid)
     db.ex("UPDATE courses SET title=?, description=?, group_id=?, materials=? WHERE id=?",
           (body.get("title", c["title"]), body.get("description", c["description"]),
            body.get("group_id", c["group_id"]) or None, body.get("materials", c["materials"]), c["id"]))
@@ -411,11 +472,16 @@ def course_update(req, body, user, cid):
 
 @route("DELETE", r"/api/teacher/courses/(\d+)", role="teacher")
 def course_delete(req, body, user, cid):
+    managed_course(user, cid)
+    require(not db.q1("SELECT 1 FROM lesson_chats lc JOIN lessons l ON l.id=lc.lesson_id WHERE l.course_id=?",
+                      (cid,)), 409, "В курсе уже есть чаты студентов. История сохранена.")
     db.ex("DELETE FROM courses WHERE id=?", (int(cid),))
     return {"ok": True}
 
 
 def _task_fields(body):
+    task_format = body.get("format", "code")
+    require(isinstance(task_format, str) and task_format in agent.TASK_FORMATS, 400, "Неизвестный формат задания")
     rules = body.get("rules") or {}
     clean_rules = {
         "forbidden": [str(f) for f in rules.get("forbidden", []) if str(f).strip()][:30],
@@ -430,13 +496,13 @@ def _task_fields(body):
               "hidden": bool(t.get("hidden"))} for t in body.get("tests", []) if isinstance(t, dict)]
     mode = body.get("mode", "hints")
     require(mode in agent.MODES, 400, "Неизвестный режим агента")
-    lang = body.get("language", "python")
+    lang = body.get("language", "python") if task_format == "code" else "python"
     require(lang in ("python", "cpp"), 400, "Поддерживаются Python и C++")
     kind = body.get("kind", "study")
     require(kind in ("study", "control"), 400)
     require(str(body.get("title", "")).strip(), 400, "Укажите название задания")
     return (str(body["title"]).strip(), str(body.get("description", "")), lang, str(body.get("starter_code", "")),
-            mode, json.dumps(clean_rules, ensure_ascii=False), json.dumps(tests, ensure_ascii=False), kind)
+            mode, json.dumps(clean_rules, ensure_ascii=False), json.dumps(tests, ensure_ascii=False), kind, task_format)
 
 
 @route("POST", "/api/teacher/tasks", role="teacher")
@@ -446,21 +512,26 @@ def task_create(req, body, user):
     f = _task_fields(body)
     pos = (db.q1("SELECT MAX(position) m FROM tasks WHERE course_id=?", (cid,))["m"] or 0) + 1
     tid = db.ex("INSERT INTO tasks (course_id, title, description, language, starter_code, mode, rules, tests, kind,"
-                " position, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)", (cid, *f, pos, time.time()))
+                " format, position, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (cid, *f, pos, time.time()))
     return {"id": tid}
 
 
 @route("GET", r"/api/teacher/tasks/(\d+)", role="teacher")
 def task_get(req, body, user, tid):
-    return task_full(get_task(int(tid)))
+    result = task_full(get_task(int(tid)))
+    result["format_locked"] = bool(db.q1("SELECT id FROM sessions WHERE task_id=? LIMIT 1", (int(tid),)))
+    return result
 
 
 @route("PUT", r"/api/teacher/tasks/(\d+)", role="teacher")
 def task_update(req, body, user, tid):
     t = get_task(int(tid))
-    f = _task_fields(body)
-    db.ex("UPDATE tasks SET title=?, description=?, language=?, starter_code=?, mode=?, rules=?, tests=?, kind=? "
-          "WHERE id=?", (*f, t["id"]))
+    f = _task_fields({"format": t["format"], **body})
+    cur = db.connect().execute(
+        "UPDATE tasks SET title=?, description=?, language=?, starter_code=?, mode=?, rules=?, tests=?, kind=?, format=? "
+        "WHERE id=? AND (format=? OR NOT EXISTS (SELECT 1 FROM sessions WHERE task_id=tasks.id))",
+        (*f, t["id"], f[-1]))
+    require(cur.rowcount, 409, "Студенты уже начали работу. Для другого формата создайте новое задание.")
     return {"ok": True}
 
 
@@ -505,8 +576,8 @@ def task_control(req, body, user, tid):
         # завершение контрольной: автоматически сдаём все незакрытые работы
         t = get_task(t["id"])
         for s in db.q("SELECT * FROM sessions WHERE task_id=? AND status='active'", (t["id"],)):
-            _do_submit(s, t, auto=True)
-            auto += 1
+            if _do_submit(s, t, auto=True):
+                auto += 1
     else:
         for s in db.q("SELECT id FROM sessions WHERE task_id=? AND status='active'", (t["id"],)):
             db.log_event(s["id"], "control_start", {"by": user["name"]})
@@ -558,7 +629,7 @@ def session_teacher_check(req, body, user, sid):
     require(not pending_check(s["id"]), 409, "У студента уже есть неотвеченный вопрос")
     task = get_task(s["task_id"])
     code = s["code"] or ""
-    require(code.strip(), 400, "Студент ещё не написал код")
+    require(code.strip() or body.get("question", "").strip(), 400, "Студент ещё не сохранил черновик. Введите вопрос.")
     lines = code.split("\n")
     agent_lines = jload(s["agent_lines"], [])
     if body.get("fragment"):
@@ -646,24 +717,31 @@ def _course_report(cid):
 
 @route("GET", r"/api/teacher/courses/(\d+)/report", role="teacher")
 def course_report(req, body, user, cid):
+    managed_course(user, cid)
     course, tasks, rows, summary = _course_report(int(cid))
-    return {"course": course, "tasks": [{"id": t["id"], "title": t["title"], "kind": t["kind"]} for t in tasks],
+    return {"course": course, "tasks": [{"id": t["id"], "title": t["title"], "kind": t["kind"], "format": t["format"]}
+                                       for t in tasks],
             "rows": rows, "summary": summary}
 
 
 @route("GET", r"/api/teacher/courses/(\d+)/export\.csv", role="teacher")
 def course_export(req, body, user, cid):
+    managed_course(user, cid)
     course, tasks, rows, _ = _course_report(int(cid))
     buf = io.StringIO()
     w = csv.writer(buf, delimiter=";")
     # формат, совместимый с импортом оценок Moodle (идентификатор + столбцы оценок)
-    w.writerow(["Логин", "ФИО"] + [f"{t['title']} (оценка)" for t in tasks] + [f"{t['title']} (тесты)" for t in tasks])
+    w.writerow(["Логин", "ФИО"] + [f"{t['title']} (оценка)" for t in tasks] +
+               [f"{t['title']} (тесты)" if t["format"] == "code" else f"{t['title']} (сдача)" for t in tasks])
     for r in rows:
         grades, tests = [], []
-        for c in r["cells"]:
+        for task, c in zip(tasks, r["cells"]):
             sub = c["submission"]
             grades.append(sub["grade"] if sub and sub["grade"] else "")
-            tests.append(f"{sub['passed']}/{sub['total']}" if sub else "")
+            if task["format"] == "code":
+                tests.append(f"{sub['passed']}/{sub['total']}" if sub else "")
+            else:
+                tests.append("Сдано" if sub else "")
         w.writerow([r["student"]["login"], r["student"]["name"]] + grades + tests)
     data = ("﻿" + buf.getvalue()).encode("utf-8")
     return RawResponse(data, "text/csv; charset=utf-8",
@@ -728,7 +806,7 @@ def settings_get(req, body, user):
             cfg[r]["api_key"] = "••••••"
     return {"llm": cfg, "presets": llm.PRESETS, "runner": db.get_setting("runner") or {"timeout": 5,
                                                                                           "use_docker": False},
-            "languages": runner.languages_status(), "in_docker": llm.IN_DOCKER}
+            "languages": runner.languages_status() if ARCHIVE else {}, "in_docker": llm.IN_DOCKER}
 
 
 @route("PUT", "/api/admin/settings", role="teacher")
@@ -813,10 +891,133 @@ def guard_test(req, body, user):
 
 # ======================================================================== универсальный агент (проекты)
 
+def managed_course(user, cid):
+    c = db.q1("SELECT * FROM courses WHERE id=?", (cid,))
+    require(c, 404, "Курс не найден")
+    require(user["role"] == "admin" or c["teacher_id"] == user["id"], 403, "Это курс другого преподавателя")
+    return c
+
+
+@route("GET", "/api/mentor", role="any")
+def mentor_home(req, body, user):
+    lessons = db.q("SELECT l.*, c.title AS course FROM lessons l JOIN courses c ON c.id=l.course_id "
+                   "WHERE c.group_id=? ORDER BY c.id,l.id", (user.get("group_id"),))
+    group_mode = ws.max_mode_for(user)
+    for lesson in lessons:
+        lesson["effective_mode"] = local_agent.lesson_mode(lesson, group_mode)
+    chats = db.q("SELECT p.id,p.title,p.updated_at,lc.lesson_id FROM projects p "
+                 "LEFT JOIN lesson_chats lc ON lc.project_id=p.id WHERE p.owner_id=? AND p.language='local' "
+                 "ORDER BY p.updated_at DESC", (user["id"],))
+    return {"lessons": lessons, "chats": chats, "mode": group_mode,
+            "modes": ws.WS_MODES, "mock": llm.is_mock("main"), "archive": ARCHIVE}
+
+
+@route("GET", "/api/mentor/mode", role="any")
+def mentor_personal_mode(req, body, user):
+    return {"mode": ws.max_mode_for(user)}
+
+
+@route("POST", "/api/mentor/chats", role="any")
+def mentor_create(req, body, user):
+    lid = body.get("lesson_id")
+    title = str(body.get("title", "")).strip()
+    if lid is not None:
+        require(type(lid) is int and lid > 0)
+        lesson = db.q1("SELECT l.* FROM lessons l JOIN courses c ON c.id=l.course_id "
+                        "WHERE l.id=? AND c.group_id=?", (lid, user.get("group_id")))
+        require(lesson, 403, "Урок не для вашей группы")
+        title = lesson["title"]
+    return {"id": local_agent.create_chat(user, title, lid)}
+
+
+@route("POST", "/api/teacher/lessons", role="teacher")
+@route("PUT", r"/api/teacher/lessons/(\d+)", role="teacher")
+def lesson_save(req, body, user, lid=None):
+    title = str(body.get("title", "")).strip()
+    instructions = str(body.get("instructions", "")).strip()
+    if lid:
+        lesson = db.q1("SELECT * FROM lessons WHERE id=?", (lid,))
+        require(lesson, 404, "Урок не найден")
+        managed_course(user, lesson["course_id"])
+    mode = body.get("mode", lesson["mode"] if lid and not lesson["inherit_mode"] else "group")
+    inherit = int(mode == "group")
+    require(0 < len(title) <= 150 and len(instructions) <= 10000 and isinstance(mode, str)
+            and (inherit or mode in ws.WS_MODES),
+            400, "Проверьте название, описание и режим урока")
+    if lid:
+        db.ex("UPDATE lessons SET title=?,instructions=?,mode=?,inherit_mode=? WHERE id=?",
+              (title, instructions, lesson["mode"] if inherit else mode, inherit, lid))
+    else:
+        c = managed_course(user, body.get("course_id"))
+        require(c["group_id"], 400, "Назначьте группу в настройках курса")
+        lid = db.ex("INSERT INTO lessons(course_id,title,instructions,mode,inherit_mode) VALUES(?,?,?,?,?)",
+                    (c["id"], title, instructions, "hints" if inherit else mode, inherit))
+    return {"id": int(lid)}
+
+
+@route("GET", r"/api/teacher/lessons/(\d+)/activity", role="teacher")
+def lesson_activity(req, body, user, lid):
+    lesson = db.q1("SELECT * FROM lessons WHERE id=?", (lid,))
+    require(lesson, 404, "Урок не найден")
+    course = managed_course(user, lesson["course_id"])
+    rows = db.q(
+        "SELECT u.name,u.id AS student_id,p.id,p.updated_at,lc.seen,lc.help_requested,lc.feedback, "
+        "(SELECT COUNT(*) FROM ws_events e WHERE e.project_id=p.id AND e.type='chat_user') AS requests, "
+        "(SELECT COUNT(*) FROM ws_events e WHERE e.project_id=p.id AND e.type='tool') AS actions "
+        "FROM users u LEFT JOIN (projects p JOIN lesson_chats lc ON lc.project_id=p.id) "
+        "ON p.owner_id=u.id AND lc.lesson_id=? WHERE u.group_id=? AND u.role='student' "
+        "ORDER BY lc.help_requested DESC, p.updated_at DESC, u.name", (lid, course["group_id"]))
+    return {"rows": rows, "now": time.time(), "lesson": lesson}
+
+
+@route("POST", r"/api/mentor/chats/(\d+)/feedback", role="teacher")
+def mentor_feedback(req, body, user, pid):
+    lesson = local_agent.lesson_for(pid)
+    require(lesson, 404, "Урок не найден")
+    managed_course(user, lesson["course_id"])
+    text = str(body.get("text", "")).strip()
+    require(0 < len(text) <= 3000, 400, "Введите комментарий до 3000 символов")
+    db.ex("UPDATE lesson_chats SET feedback=?,help_requested=0 WHERE project_id=?", (text, pid))
+    ws.log(pid, "feedback", {"text": text})
+    return {"ok": True}
+
+
+@route("POST", r"/api/mentor/chats/(\d+)/state", role="any")
+def mentor_state(req, body, user, pid):
+    p = ws_project_access(user, pid, write=True)
+    require(p["language"] == "local")
+    if "help" in body:
+        require(local_agent.lesson_for(pid), 400, "Выберите урок")
+        db.ex("UPDATE lesson_chats SET help_requested=? WHERE project_id=?", (int(bool(body["help"])), pid))
+    db.ex("UPDATE lesson_chats SET seen=? WHERE project_id=?", (time.time(), pid))
+    lesson = local_agent.lesson_for(pid)
+    return {"mode": ws.effective_mode(p, user), "feedback": lesson and lesson["feedback"],
+            "help": bool(lesson and lesson["help_requested"])}
+
+
+@route("POST", r"/api/mentor/runs/(\w+)/result", role="any")
+def mentor_result(req, body, user, run_id):
+    try:
+        ok = local_agent.answer(run_id, user["id"], body)
+    except ValueError as e:
+        raise HttpError(409, str(e))
+    require(ok, 409, "Запрос к папке уже закрыт или принадлежит другому пользователю")
+    return {"ok": True}
+
+
 def ws_project_access(user, pid, write=False):
     p = db.q1("SELECT * FROM projects WHERE id=?", (int(pid),))
     require(p, 404, "Проект не найден")
     own = p["owner_id"] == user["id"]
+    if p["language"] == "local":
+        lesson = local_agent.lesson_for(p["id"])
+        if own and lesson:
+            require(lesson["group_id"] == user.get("group_id"), 403, "Урок недоступен")
+        if not own:
+            require(lesson and (user["role"] == "admin" or lesson["teacher_id"] == user["id"]),
+                    403, "Нет доступа к чату")
+    else:
+        require(ARCHIVE, 403, "Старые проекты доступны в архивном режиме")
     if not own:
         require(user["role"] in ("teacher", "admin") and not write, 403, "Нет доступа к проекту")
     return p
@@ -834,7 +1035,7 @@ def ws_projects(req, body, user):
     uid = user["id"]
     if req.query.get("user_id") and user["role"] in ("teacher", "admin"):
         uid = int(req.query["user_id"])
-    rows = db.q("SELECT * FROM projects WHERE owner_id=? ORDER BY updated_at DESC", (uid,))
+    rows = db.q("SELECT * FROM projects WHERE owner_id=? AND language!='local' ORDER BY updated_at DESC", (uid,))
     out = []
     for p in rows:
         d = ws_project_public(p, user)
@@ -858,17 +1059,20 @@ def ws_project_get(req, body, user, pid):
     d = ws_project_public(p, user)
     owner = db.q1("SELECT * FROM users WHERE id=?", (p["owner_id"],))
     d["effective_mode"] = ws.effective_mode(p, owner)
-    d["max_mode"] = ws.max_mode_for(owner)
+    d["max_mode"] = d["effective_mode"] if p["language"] == "local" and owner["role"] == "student" else ws.max_mode_for(owner)
     d["can_choose"] = owner["role"] in ("teacher", "admin") and not d["readonly"]
-    d["files"] = ws.list_files(p["id"])
+    d["files"] = [] if p["language"] == "local" else ws.list_files(p["id"])
+    if p["language"] == "local":
+        lesson = local_agent.lesson_for(p["id"])
+        d["lesson"] = {k: lesson[k] for k in ("id", "course", "title", "instructions", "feedback", "help_requested")} if lesson else None
     chat = []
     for e in db.q("SELECT ts, type, payload FROM ws_events WHERE project_id=? AND type IN "
-                  "('chat_user','chat_agent','tool','bypass_attempt','agent_violation') ORDER BY id", (p["id"],)):
+                  "('chat_user','chat_agent','tool','bypass_attempt','agent_violation','agent_error') ORDER BY id", (p["id"],)):
         pl = jload(e["payload"], {})
         chat.append({"type": e["type"], "ts": e["ts"], **pl})
     d["chat"] = chat
     d["modes"] = ws.WS_MODES
-    d["languages"] = runner.languages_status()
+    d["languages"] = {} if p["language"] == "local" else runner.languages_status()
     with ws.RUNS_LOCK:
         active = [r["id"] for r in ws.RUNS.values() if r["project_id"] == p["id"] and r["status"] == "running"]
     d["active_run"] = active[0] if active else None
@@ -891,13 +1095,18 @@ def ws_project_update(req, body, user, pid):
 @route("DELETE", r"/api/ws/projects/(\d+)", role="any")
 def ws_project_delete(req, body, user, pid):
     p = ws_project_access(user, pid, write=True)
-    ws.delete_project(p["id"])
+    if p["language"] == "local":
+        require(not local_agent.lesson_for(p["id"]), 403, "История урока сохраняется")
+        db.ex("DELETE FROM projects WHERE id=?", (p["id"],))
+    else:
+        ws.delete_project(p["id"])
     return {"ok": True}
 
 
 @route("GET", r"/api/ws/projects/(\d+)/file", role="any")
 def ws_file_get(req, body, user, pid):
     p = ws_project_access(user, pid)
+    require(p["language"] != "local", 403, "Папка доступна только в браузере владельца")
     try:
         return {"path": req.query.get("path", ""), "content": ws.read_file(p["id"], req.query.get("path", ""))}
     except (ValueError, FileNotFoundError) as e:
@@ -907,6 +1116,7 @@ def ws_file_get(req, body, user, pid):
 @route("PUT", r"/api/ws/projects/(\d+)/file", role="any")
 def ws_file_put(req, body, user, pid):
     p = ws_project_access(user, pid, write=True)
+    require(p["language"] != "local", 403, "Папка доступна только в браузере владельца")
     try:
         ws.write_file(p["id"], str(body.get("path", "")), str(body.get("content", "")))
     except ValueError as e:
@@ -917,6 +1127,7 @@ def ws_file_put(req, body, user, pid):
 @route("POST", r"/api/ws/projects/(\d+)/file/delete", role="any")
 def ws_file_delete(req, body, user, pid):
     p = ws_project_access(user, pid, write=True)
+    require(p["language"] != "local", 403, "Папка доступна только в браузере владельца")
     try:
         ws.delete_file(p["id"], str(body.get("path", "")))
     except (ValueError, FileNotFoundError) as e:
@@ -927,6 +1138,7 @@ def ws_file_delete(req, body, user, pid):
 @route("POST", r"/api/ws/projects/(\d+)/run", role="any")
 def ws_run(req, body, user, pid):
     p = ws_project_access(user, pid, write=True)
+    require(p["language"] != "local", 403, "Папка доступна только в браузере владельца")
     try:
         r = ws.run_file(p["id"], str(body.get("path", "")), str(body.get("stdin", ""))[:100_000])
     except (ValueError, FileNotFoundError) as e:
@@ -943,7 +1155,11 @@ def ws_agent(req, body, user, pid):
     with ws.RUNS_LOCK:
         busy = any(r["project_id"] == p["id"] and r["status"] == "running" for r in ws.RUNS.values())
     require(not busy, 409, "Агент уже работает над этим проектом")
-    run = ws.start_run(p, user, msg)
+    p["connected"] = body.get("connected") is True
+    try:
+        run = ws.start_run(p, user, msg)
+    except ValueError as e:
+        raise HttpError(409, str(e))
     return {"run_id": run["id"], "mode": run["mode"]}
 
 
@@ -951,7 +1167,13 @@ def ws_agent(req, body, user, pid):
 def ws_run_get(req, body, user, run_id):
     r = ws.get_run(run_id, int(req.query.get("after", 0)))
     require(r, 404, "Запуск агента не найден")
-    require(r["user_id"] == user["id"] or user["role"] in ("teacher", "admin"), 403, "Нет доступа")
+    ws_project_access(user, r["project_id"])
+    if r["user_id"] == user["id"]:
+        try:
+            r["ticket"] = local_agent.pending(run_id, user["id"])
+        except ValueError as e:
+            ws.cancel_run(run_id)
+            raise HttpError(409, str(e))
     return r
 
 
@@ -998,6 +1220,140 @@ def ws_students(req, body, user):
     return {"students": rows}
 
 
+# ======================================================================== материалы учебной сессии
+
+def _file_session(user, sid, writable=False):
+    s = db.q1("SELECT * FROM sessions WHERE id=?", (sid,))
+    require(s, 404, "Сессия не найдена")
+    require(s["user_id"] == user["id"] or (not writable and user["role"] in ("teacher", "admin")),
+            403, "Нет доступа к работе")
+    task = get_task(s["task_id"])
+    require(task["format"] in task_files.FILE_FORMATS, 400, "В этом задании нет файлов")
+    if writable:
+        require(not session_readonly(s, task), 409, "Работа закрыта")
+        check = check_public(pending_check(s["id"]), task)
+        require(not check or not check["blocking"], 409, "Сначала ответьте на вопрос преподавателя")
+    return s, task
+
+
+def _file_version(req, sid):
+    sub_id = req.query.get("submission_id")
+    if sub_id is None:
+        return None
+    sub = db.q1("SELECT id, code FROM submissions WHERE id=? AND session_id=?", (sub_id, sid))
+    require(sub, 404, "Сдача не найдена")
+    return sub
+
+
+def _attachment(data, filename, mime):
+    name = urllib.parse.quote(filename, safe="")
+    return RawResponse(data, mime, {"Content-Disposition": f"attachment; filename*=UTF-8''{name}",
+                                    "X-Content-Type-Options": "nosniff"})
+
+
+@route("GET", r"/api/sessions/(\d+)/files", role="any")
+def session_files(req, body, user, sid):
+    _file_session(user, sid)
+    sub = _file_version(req, sid)
+    return {"files": task_files.list_files(sid, sub["id"] if sub else None)}
+
+
+@route("GET", r"/api/sessions/(\d+)/(file|download)", role="any")
+def session_read_file(req, body, user, sid, action):
+    _file_session(user, sid)
+    sub = _file_version(req, sid)
+    path = req.query.get("path")
+    try:
+        row = task_files.get_file(sid, path, sub["id"] if sub else None)
+    except ValueError as e:
+        raise HttpError(400, str(e))
+    require(row, 404, "Файл не найден")
+    if action == "download":
+        return _attachment(row["content"].encode("utf-8"), path.split("/")[-1], "application/octet-stream")
+    return row
+
+
+@route("POST", r"/api/sessions/(\d+)/(file|apply-file)", role="student")
+@route("DELETE", r"/api/sessions/(\d+)/(file)", role="student")
+def session_change_file(req, body, user, sid, action):
+    conn = db.connect()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        s, task = _file_session(user, sid, writable=True)
+        content = body.get("content")
+        path = task_files.safe_path(req.query.get("path") if req.command == "DELETE" else body.get("path"))
+        check = None
+        if action == "apply-file":
+            require(task["kind"] == "study" and agent.effective_mode(s, task) == "free", 403,
+                    "Текущий режим агента не разрешает создание файлов")
+            event = db.q1("SELECT payload FROM events WHERE id=? AND session_id=? AND type='chat_agent'",
+                          (body.get("event_id"), sid))
+            payload = jload(event["payload"], {}) if event else {}
+            require(path in payload.get("files", []) and payload.get("mode") == "free" and not payload.get("blocked"),
+                    400, "В ответе агента нет такого предложения")
+            content = task_files.proposals(payload["text"]).get(path)
+        if req.command == "DELETE":
+            require(task_files.get_file(sid, path), 404, "Файл не найден")
+            db.ex("DELETE FROM session_files WHERE session_id=? AND path=?", (sid, path))
+            event_type = "file_delete"
+        else:
+            task_files.save(sid, path, content)
+            event_type = "agent_file_accept" if action == "apply-file" else "file_save"
+        db.log_event(sid, event_type, {"path": path})
+        if action == "apply-file" and agent.task_rules(task)["understanding"] != "off":
+            question = f"Какую задачу решает файл {path} и как вы проверите результат?"
+            cid = db.ex("INSERT INTO checks(session_id,source,fragment,question,created_at) VALUES (?,?,?,?,?)",
+                        (sid, "insert", content[:5000], question, time.time()))
+            db.log_event(sid, "check_asked", {"check_id": cid, "question": question, "source": "insert"})
+            check = check_public(db.q1("SELECT * FROM checks WHERE id=?", (cid,)), task)
+        conn.commit()
+        return {"ok": True, "check": check}
+    except ValueError as e:
+        conn.rollback()
+        raise HttpError(400, str(e))
+    except Exception:
+        conn.rollback()
+        raise
+
+
+@route("POST", r"/api/sessions/(\d+)/run-file", role="student")
+def session_run_project(req, body, user, sid):
+    _, task = _file_session(user, sid, writable=True)
+    require(task["format"] == "project", 400, "Запуск файлов доступен в проектном задании")
+    files = db.q("SELECT path, content FROM session_files WHERE session_id=?", (sid,))
+    try:
+        result = runner.run_project({f["path"]: f["content"] for f in files}, body.get("path"),
+                                    str(body.get("stdin", ""))[:100_000])
+    except ValueError as e:
+        raise HttpError(400, str(e))
+    db.log_event(sid, "run", {"path": body.get("path"), "exit_code": result["exit_code"],
+                              "stdout": result["stdout"][:4000], "stderr": result["stderr"][:4000]})
+    if result["exit_code"] != 0:
+        db.log_event(sid, "run_error", {"stderr": result["stderr"][-1500:]})
+    return result
+
+
+@route("GET", r"/api/sessions/(\d+)/export", role="any")
+def session_export(req, body, user, sid):
+    s, task = _file_session(user, sid)
+    sub = _file_version(req, sid)
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", task["title"]) or "Работа"
+    if task["format"] == "project":
+        try:
+            data = task_files.archive(sid, sub["id"] if sub else None)
+        except ValueError as e:
+            raise HttpError(400, str(e))
+        return _attachment(data, name + ".zip", "application/zip")
+    text = (sub or s)["code"]
+    require(text.strip(), 400, "Сначала сохраните текст работы")
+    ext = "docx" if task["format"] == "document" else "pptx"
+    try:
+        data = (exports.document if ext == "docx" else exports.presentation)(task["title"], text)
+    except ValueError as e:
+        raise HttpError(400, str(e))
+    return _attachment(data, f"{name}.{ext}", exports.MIME[ext])
+
+
 # ======================================================================== HTTP plumbing
 
 class RawResponse:
@@ -1008,6 +1364,12 @@ class RawResponse:
 class Handler(BaseHTTPRequestHandler):
     server_version = "AIEDU/0.1"
     protocol_version = "HTTP/1.1"
+
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            db.close()
 
     def log_message(self, fmt, *args):
         if os.environ.get("AIEDU_VERBOSE"):
@@ -1070,6 +1432,11 @@ class Handler(BaseHTTPRequestHandler):
                         raise HttpError(403, "Доступно только преподавателю")
                     if role == "student" and user["role"] != "student":
                         raise HttpError(403, "Доступно только студенту")
+                if not ARCHIVE:
+                    legacy = path.startswith(("/api/sessions/", "/api/student/", "/api/checks/",
+                                              "/api/teacher/tasks", "/api/teacher/sessions/", "/api/teacher/submissions/"))
+                    require(not legacy and fn not in (ws_project_create, ws_projects, ws_students, guard_test),
+                            403, "Этот раздел доступен в архивном режиме")
                 result = fn(self, body, user, *match.groups())
                 if isinstance(result, RawResponse):
                     return self._send(200, result.data, result.ctype, result.headers)
@@ -1084,8 +1451,10 @@ class Handler(BaseHTTPRequestHandler):
     def _static(self, path):
         if path in ("/", ""):
             path = "/index.html"
-        elif path in ("/student", "/teacher", "/agent"):
-            path += ".html"
+        elif path in ("/student", "/agent"):
+            path = "/mentor.html"
+        elif path == "/teacher":
+            path = "/teacher.html"
         full = os.path.normpath(os.path.join(WEB_DIR, urllib.parse.unquote(path).lstrip("/")))
         if not full.startswith(os.path.normpath(WEB_DIR)) or not os.path.isfile(full):
             return self._send(404, "Не найдено".encode("utf-8"), "text/plain; charset=utf-8")
@@ -1094,7 +1463,7 @@ class Handler(BaseHTTPRequestHandler):
             ctype += "; charset=utf-8"
         with open(full, "rb") as f:
             data = f.read()
-        if PUBLIC and full.endswith("index.html"):
+        if (PUBLIC or self.headers.get("X-Forwarded-For") or self.client_address[0] not in ("127.0.0.1", "::1")) and full.endswith("index.html"):
             # публичный режим: демо-учётки с известными паролями на странице входа не показываем
             data = re.sub(rb'<div class="demo">.*?</div>\s*</div>', b"", data, flags=re.S)
         cache = {"Cache-Control": "max-age=86400"} if "/vendor/" in path else {}
@@ -1122,7 +1491,7 @@ class Handler(BaseHTTPRequestHandler):
         self._handle("DELETE")
 
 
-def run(host="127.0.0.1", port=8000, ready=None):
+def run(host="127.0.0.1", port=8000, ready=None, cert=None, key=None):
     mimetypes.add_type("application/javascript", ".js")
     mimetypes.add_type("text/css", ".css")
     db.init()
@@ -1130,10 +1499,15 @@ def run(host="127.0.0.1", port=8000, ready=None):
         print("Созданы демо-данные: teacher/teacher, student1..student4/student, admin/admin", flush=True)
     server = ThreadingHTTPServer((host, port), Handler)
     server.daemon_threads = True
+    if cert:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert, key)
+        server.socket = ctx.wrap_socket(server.socket, server_side=True)
     if ready is not None:
         ready.set()
     shown = "localhost" if host in ("127.0.0.1", "0.0.0.0") else host
-    print(f"ИИ-наставник запущен: http://{shown}:{port}  (Ctrl+C — остановить)", flush=True)
+    scheme = "https" if cert else "http"
+    print(f"G-Mentor запущен: {scheme}://{shown}:{port}  (Ctrl+C — остановить)", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

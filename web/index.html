@@ -3,20 +3,17 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ИИ-наставник — вход</title>
+<title>G-Mentor — вход</title>
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/common.css">
+<script src="/theme.js"></script>
 <style>
-  body { min-height: 100vh; display: grid; grid-template-rows: auto 1fr auto; }
+  body { min-height: 100vh; display: grid; grid-template-rows: auto 1fr; }
   .top { display: flex; align-items: center; justify-content: space-between; padding: 28px 48px; }
   .stage { display: grid; grid-template-columns: repeat(12, 1fr); gap: 24px; padding: 0 48px; align-items: center; }
   .pitch { grid-column: 1 / span 7; padding: 40px 0; }
   .pitch h1 { font-size: clamp(40px, 6vw, 88px); line-height: .98; letter-spacing: -0.045em; max-width: 11em; margin-bottom: 40px; }
-  .principles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0; border-top: 1px solid var(--line); max-width: 760px; }
-  .principles > div { padding: 18px 20px 0 0; }
-  .principles .num { font-size: 44px; display: block; margin-bottom: 10px; color: var(--line-2); transition: color var(--t-fast) var(--ease); }
-  .principles > div:hover .num { color: var(--text); }
-  .principles p { margin: 0; color: var(--muted); font-size: 14px; max-width: 18em; }
+  .pitch p { max-width: 34em; font-size: 17px; color: var(--muted); }
   .login { grid-column: 9 / span 4; background: var(--panel); border: 1px solid var(--line); padding: 32px; }
   .login h2 { font-size: 28px; margin-bottom: 24px; }
   .login form { display: flex; flex-direction: column; gap: 16px; }
@@ -27,35 +24,37 @@
   .demo button:hover { padding-left: 10px; padding-right: 10px; }
   .demo button .label { color: inherit; opacity: .7; }
   .err { border: 1px solid var(--text); padding: 9px 12px; font-size: 14px; }
-  .foot { padding: 24px 48px; display: flex; gap: 24px; color: var(--dim); }
   @media (max-width: 960px) {
-    .top, .stage, .foot { padding-left: 20px; padding-right: 20px; }
+    .top, .stage { padding-left: 20px; padding-right: 20px; }
     .pitch, .login { grid-column: 1 / -1; }
-    .principles { grid-template-columns: 1fr; }
     .login { margin-bottom: 30px; }
+  }
+  @media (max-width: 580px) {
+    .top { padding: 14px 18px; }
+    .stage { display: block; padding: 0 16px; }
+    .pitch { padding: 20px 0; }
+    .pitch h1 { font-size: clamp(30px, 9vw, 44px); margin-bottom: 12px; }
+    .pitch p { font-size: 15px; margin-bottom: 0; }
+    .login { padding: 20px 16px; }
+    .demo button { white-space: normal; text-align: left; flex-wrap: wrap; }
   }
 </style>
 </head>
 <body>
 <header class="top rv" style="--i:0">
-  <div class="brand"><span class="logo-mx"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>ИИ-наставник</div>
-  <span class="label muted">Учебная платформа · локальный прототип</span>
+  <div class="brand"><span class="logo-mx" aria-hidden="true"></span>G-Mentor</div>
+  <button id="theme" class="ghost" aria-label="Сменить тему"></button>
 </header>
 
 <main class="stage">
   <section class="pitch">
-    <span class="eyebrow rv" style="--i:1">Программирование · вуз и колледж</span>
-    <h1 class="rv" style="--i:2">Пишем код с&nbsp;ИИ и&nbsp;понимаем каждую строку<span class="caret"></span></h1>
-    <div class="principles rv" style="--i:3">
-      <div><span class="num">01</span><p>Агент работает по правилам преподавателя: объясняет, подсказывает или молчит.</p></div>
-      <div><span class="num">02</span><p>После кода от ИИ — вопрос на понимание. Без ответа дальше не пройти.</p></div>
-      <div><span class="num">03</span><p>Весь путь к решению записан: правки, диалог, запуски, проверки.</p></div>
-    </div>
+    <span class="eyebrow">Учёба и проекты</span>
+    <h1 class="rv">Разбирайтесь<br>вместе с ИИ</h1>
+    <p>Задавайте вопросы, разбирайте код из своей папки и получайте помощь преподавателя на уроке.</p>
   </section>
 
   <section class="login rv" style="--i:3">
-    <span class="eyebrow">Вход</span>
-    <h2>Учётная запись вуза</h2>
+    <h2>Вход в платформу</h2>
     <form id="f">
       <label class="field"><span>Логин</span><input name="login" autocomplete="username" autofocus required></label>
       <label class="field"><span>Пароль</span><input name="password" type="password" autocomplete="current-password" required></label>
@@ -63,7 +62,7 @@
       <button class="primary" type="submit"><span>Войти</span><svg class="ic" viewBox="0 0 16 16"><path d="M3 8h10M9 4l4 4-4 4"/></svg></button>
     </form>
     <div class="demo">
-      <span class="eyebrow">Демо-учётки</span>
+      <span class="eyebrow">Демонстрационный вход</span>
       <div class="list">
         <button data-l="teacher" data-p="teacher"><span>Ирина Павлова</span><span class="label">преподаватель</span></button>
         <button data-l="student1" data-p="student"><span>Алексей Смирнов</span><span class="label">студент</span></button>
@@ -74,13 +73,10 @@
   </section>
 </main>
 
-<footer class="foot label rv" style="--i:4">
-  <span>Режимы агента 01–05</span><span>Данные хранятся локально</span><span>Модели: Ollama · LM Studio · vLLM</span>
-</footer>
 
 <script src="/common.js"></script>
 <script>
-  const go = u => location.href = (u.role === 'student') ? '/student' : '/teacher';
+  const go = u => location.href = (u.role === 'student') ? '/student' : '/agent';
   api('GET', '/api/me').then(r => go(r.user)).catch(() => {});
   async function doLogin(login, password) {
     $('#err').classList.add('hidden');

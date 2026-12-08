@@ -1,4 +1,4 @@
-"""Создаёт ярлыки «ИИ-наставник» на рабочем столе и в меню «Пуск» (Windows).
+"""Создаёт ярлыки «G-Mentor» на рабочем столе и в меню «Пуск» (Windows).
 
 Запуск: python desktop/install_shortcut.py   (или install_desktop.bat)
 Ярлык запускает desktop/launcher.pyw через pythonw.exe — без консольного окна.
@@ -34,13 +34,13 @@ def main():
 $shell = New-Object -ComObject WScript.Shell
 $dirs = @([Environment]::GetFolderPath('Desktop'), (Join-Path ([Environment]::GetFolderPath('StartMenu')) 'Programs'))
 foreach ($d in $dirs) {{
-  $p = Join-Path $d 'ИИ-наставник.lnk'
+  $p = Join-Path $d 'G-Mentor.lnk'
   $l = $shell.CreateShortcut($p)
   $l.TargetPath = {ps_str(pythonw)}
   $l.Arguments = {ps_str('"' + launcher + '"')}
   $l.WorkingDirectory = {ps_str(ROOT)}
   $l.IconLocation = {ps_str(icon + ',0')}
-  $l.Description = 'ИИ-наставник: универсальный ИИ-агент и учебная платформа по программированию'
+  $l.Description = 'G-Mentor: универсальный ИИ-агент и учебная платформа по программированию'
   $l.Save()
   [Console]::Out.WriteLine($p)
 }}

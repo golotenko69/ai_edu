@@ -16,19 +16,15 @@ body { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
 .modes-strip { display: grid; grid-template-columns: repeat(3, 1fr); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); margin-bottom: 56px; }
 .modes-strip > div { padding: 20px 24px 22px 0; }
 .modes-strip > div + div { padding-left: 24px; border-left: 1px solid var(--line); }
-.modes-strip .num { font-size: 44px; color: var(--line-2); display: block; margin-bottom: 8px; }
-.modes-strip .on .num { color: var(--text); }
 .modes-strip b { font-weight: 500; display: block; margin-bottom: 4px; }
 .modes-strip p { margin: 0; color: var(--muted); font-size: 14px; }
 .modes-strip .lock { margin-top: 10px; display: inline-flex; }
 .new-proj { display: grid; grid-template-columns: minmax(0, 1fr) 180px auto; gap: 10px; margin-bottom: 28px; }
 .new-proj input { font-size: 17px; padding: 12px 14px; }
 .proj-list { border-top: 1px solid var(--line); }
-.proj-row { display: grid; grid-template-columns: 80px minmax(0, 1fr) 160px 140px 24px; gap: 18px; align-items: center; padding: 20px 0;
+.proj-row { display: grid; grid-template-columns: minmax(0, 1fr) 160px 140px 24px; gap: 18px; align-items: center; padding: 20px 0;
   border-bottom: 1px solid var(--line); cursor: pointer; transition: padding var(--t-fast) var(--ease), background var(--t-fast) var(--ease); }
 .proj-row:hover { padding-left: 6px; background: var(--panel); }
-.proj-row .num { font-size: 36px; color: var(--line-2); transition: color var(--t-fast) var(--ease); }
-.proj-row:hover .num { color: var(--text); }
 .proj-row .title { font-family: var(--font-head); font-weight: 300; font-size: 24px; letter-spacing: -0.02em; }
 .proj-row .go { color: var(--muted); transition: transform var(--t-fast) var(--ease); }
 .proj-row:hover .go { transform: translateX(4px); color: var(--text); }
@@ -109,7 +105,7 @@ body { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
 
 @media (max-width: 1200px) {
   .ide { grid-template-columns: 200px minmax(0, 1fr) 380px; }
-  .proj-row { grid-template-columns: 56px minmax(0, 1fr) 24px; }
+  .proj-row { grid-template-columns: minmax(0, 1fr) 24px; }
   .proj-row .meta, .proj-row .mode { display: none; }
   .ideas, .modes-strip { grid-template-columns: 1fr; }
   .modes-strip > div + div { border-left: none; padding-left: 0; border-top: 1px solid var(--line); }
